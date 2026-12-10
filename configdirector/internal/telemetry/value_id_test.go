@@ -8,27 +8,27 @@ import (
 
 func TestValueIDMatchesTheOtherSDKsForHello(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, "1MoOW7eqAPjhZeoELVwO9G", ValueIDFor("hello"))
+	require.Equal(t, "2jbLiz7aDmQcrA8EuwSGIV", ValueIDFor("hello"))
 }
 
 func TestValueIDMatchesTheOtherSDKsForWorld(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, "2Cg0gndCS8p6nDE5aa6LcI", ValueIDFor("world"))
+	require.Equal(t, "510G6Y2s0lTVeSansn7khQ", ValueIDFor("world"))
 }
 
 func TestValueIDMatchesTheOtherSDKsForANumber(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, "3VWjGpOwynZPh07ivDC56c", ValueIDFor("42"))
+	require.Equal(t, "4MWzvhfJy9K7HJY1IKHSl4", ValueIDFor("42"))
 }
 
 func TestValueIDMatchesTheOtherSDKsForTheEmptyString(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, "6ve2WrOl3mnciB6WIL2fIa", ValueIDFor(""))
+	require.Equal(t, "1iyAr03mEvQQNyxDk93bYY", ValueIDFor(""))
 }
 
 func TestValueIDIsZeroPaddedToTwentyTwoCharacters(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, "00FwZBdJhz9Xmmqwie9qZ7", ValueIDFor("value-301"))
+	require.Equal(t, "00HUUtJk9SMpCPnacn8dmj", ValueIDFor("value-815"))
 }
 
 func TestValueIDUsesOnlyBase62Characters(t *testing.T) {

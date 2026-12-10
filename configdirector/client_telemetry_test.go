@@ -438,7 +438,7 @@ func TestAJSONReadCarriesTheServerValueIDAndTheDigestOfItsDefault(t *testing.T) 
 	event := onlyEventOf(t, reportAfterClosing(t, client, server)).Event
 	require.Equal(t, byID("value-limits-default"), event.EvaluatedValue)
 	require.Equal(t, new("value-limits-default"), event.EvaluatedValueID)
-	require.Equal(t, byID("5zh2NOzZcJmKjjBJ5XJBzx"), event.DefaultValue)
+	require.Equal(t, byID("0N9HIGPeUp9GXwsrsSew0I"), event.DefaultValue)
 }
 
 func TestAJSONDefaultIsIdentifiedByTheDigestOfItsCompactDocument(t *testing.T) {
@@ -449,8 +449,8 @@ func TestAJSONDefaultIsIdentifiedByTheDigestOfItsCompactDocument(t *testing.T) {
 	require.NoError(t, client.JSONValue("unknown-key", &target, noUser))
 
 	event := onlyEventOf(t, reportAfterClosing(t, client, server)).Event
-	require.Equal(t, byID("2rnhxPOGf2H7CuV9sivHrq"), event.DefaultValue)
-	require.Equal(t, byID("2rnhxPOGf2H7CuV9sivHrq"), event.EvaluatedValue)
+	require.Equal(t, byID("1rfvkO0bpLNu3AqYhym0Fm"), event.DefaultValue)
+	require.Equal(t, byID("1rfvkO0bpLNu3AqYhym0Fm"), event.EvaluatedValue)
 	require.Nil(t, event.EvaluatedValueID)
 	require.Equal(t, "map[string]interface {}", event.RequestedType)
 }
@@ -463,7 +463,7 @@ func TestAJSONDefaultWithHTMLCharactersIsDigestedUnescaped(t *testing.T) {
 	require.NoError(t, client.JSONValue("unknown-key", &target, noUser))
 
 	event := onlyEventOf(t, reportAfterClosing(t, client, server)).Event
-	require.Equal(t, byID("5qShBCZPWfF6ON7XbsJ0Wl"), event.DefaultValue)
+	require.Equal(t, byID("4kZuzUC25Ke0eQKOIyvp2k"), event.DefaultValue)
 }
 
 func TestAnEmptyStringDefaultTravelsInlineAsAnEmptyValue(t *testing.T) {
@@ -497,7 +497,7 @@ func TestATypedReadOfAJSONConfigReportsBothValuesAsDocuments(t *testing.T) {
 
 	event := onlyEventOf(t, reportAfterClosing(t, client, server)).Event
 	require.Equal(t, byID("value-limits-default"), event.EvaluatedValue)
-	require.Equal(t, byID("0DNWcqYZCP0V1fCd5DKy69"), event.DefaultValue)
+	require.Equal(t, byID("6WgNbpxBk4IFW1nWDd36Mf"), event.DefaultValue)
 	require.Equal(t, "string", event.RequestedType)
 }
 
@@ -519,8 +519,8 @@ func TestADefaultLongerThan500CharactersTravelsAsItsDigest(t *testing.T) {
 	client.StringValue("unknown-key", strings.Repeat("y", 501), noUser)
 
 	event := onlyEventOf(t, reportAfterClosing(t, client, server)).Event
-	require.Equal(t, byID("3U0HsSyOct2qwhuFfMKsWO"), event.DefaultValue)
-	require.Equal(t, byID("3U0HsSyOct2qwhuFfMKsWO"), event.EvaluatedValue)
+	require.Equal(t, byID("1wJyRE2KElem1sREL9oOKq"), event.DefaultValue)
+	require.Equal(t, byID("1wJyRE2KElem1sREL9oOKq"), event.EvaluatedValue)
 }
 
 func TestAValueOfExactly500CharactersTravelsInline(t *testing.T) {

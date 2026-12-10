@@ -1,7 +1,7 @@
 package telemetry
 
 import (
-	"crypto/sha256"
+	"crypto/sha512"
 	"math/big"
 )
 
@@ -14,10 +14,10 @@ const (
 var base62Radix = big.NewInt(int64(len(base62Digits)))
 
 // ValueIDFor identifies a config value by a digest of its text, spelled exactly as every other
-// ConfigDirector SDK spells it: the leading 16 bytes of the SHA-256 digest as a base62 number,
+// ConfigDirector SDK spells it: the leading 16 bytes of the SHA-384 digest as a base62 number,
 // zero-padded to 22 characters.
 func ValueIDFor(text string) string {
-	digest := sha256.Sum256([]byte(text))
+	digest := sha512.Sum384([]byte(text))
 	number := new(big.Int).SetBytes(digest[:valueIDDigestBytes])
 
 	id := make([]byte, valueIDLength)

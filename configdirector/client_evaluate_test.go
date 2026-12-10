@@ -515,8 +515,8 @@ func TestEvaluateReportsAMapDefaultOfAnUnknownKeyByTheDigestOfItsDocument(t *tes
 
 	event := onlyEventOf(t, reportAfterClosing(t, client, server)).Event
 	require.Equal(t, "map[string]interface {}", event.RequestedType)
-	require.Equal(t, byID("2rnhxPOGf2H7CuV9sivHrq"), event.DefaultValue)
-	require.Equal(t, byID("2rnhxPOGf2H7CuV9sivHrq"), event.EvaluatedValue)
+	require.Equal(t, byID("1rfvkO0bpLNu3AqYhym0Fm"), event.DefaultValue)
+	require.Equal(t, byID("1rfvkO0bpLNu3AqYhym0Fm"), event.EvaluatedValue)
 }
 
 func TestEvaluateReportsAJSONReadByTheValueIDAndTheDigestOfItsDefault(t *testing.T) {
@@ -528,7 +528,7 @@ func TestEvaluateReportsAJSONReadByTheValueIDAndTheDigestOfItsDefault(t *testing
 	event := onlyEventOf(t, reportAfterClosing(t, client, server)).Event
 	require.Equal(t, "limits", event.RequestedType)
 	require.Equal(t, byID("value-limits-default"), event.EvaluatedValue)
-	require.Equal(t, byID("5zh2NOzZcJmKjjBJ5XJBzx"), event.DefaultValue)
+	require.Equal(t, byID("0N9HIGPeUp9GXwsrsSew0I"), event.DefaultValue)
 }
 
 func TestEvaluateRefusesABlankKeyAndReportsNothing(t *testing.T) {
