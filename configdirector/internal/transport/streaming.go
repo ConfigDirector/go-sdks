@@ -317,7 +317,10 @@ func (streaming *Streaming) sendHeartbeat(ctx context.Context, sessionID string)
 }
 
 func (streaming *Streaming) postHeartbeat(ctx context.Context, sessionID string) error {
-	body := heartbeatRequestBody{ServerSDKKey: streaming.options.SDKKey, SessionID: sessionID}
+	body, err := JSONWithoutHTMLEscaping(heartbeatRequestBody{ServerSDKKey: streaming.options.SDKKey, SessionID: sessionID})
+	if err != nil {
+		return err
+	}
 	status, err := streaming.options.PostJSON(ctx, streaming.endpoints.heartbeat, body)
 	if err != nil {
 		return err

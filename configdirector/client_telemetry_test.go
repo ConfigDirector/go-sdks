@@ -680,6 +680,124 @@ func TestAContextKindSampleIsTheKindCutTo128Characters(t *testing.T) {
 	require.Equal(t, new(strings.Repeat("É", 128)), entries[0].Event.KindSample)
 }
 
+func traitsOfJSONBytes(bytes int) map[string]any {
+	return map[string]any{"note": strings.Repeat("a", bytes-len(`{"note":""}`))}
+}
+
+func TestAContextAtTheIdentifierNameAndTraitsLimitsIsCapturedWhole(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, standardPayload())
+	identifier := strings.Repeat("é", 256)
+	name := strings.Repeat("ñ", 256)
+
+	client.BoolValue("new-checkout", false, configdirector.UserContext{ID: identifier, Name: name, Traits: traitsOfJSONBytes(65_536)})
+
+	report := reportAfterClosing(t, client, server)
+	require.Equal(t, []capturedContext{{ID: identifier, Kind: "user", Name: new(name), Traits: traitsOfJSONBytes(65_536)}}, report.DiscreteEvents.CapturedContexts)
+	require.Empty(t, report.AggregatedEvents.InvalidContext)
+}
+
+func TestTraitsAreMeasuredInTheBytesTheyAreSentIn(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, standardPayload())
+	traits := map[string]any{"note": strings.Repeat("<", 65_536-len(`{"note":""}`))}
+
+	client.BoolValue("new-checkout", false, configdirector.UserContext{ID: "42", Traits: traits})
+
+	report := reportAfterClosing(t, client, server)
+	require.Equal(t, []capturedContext{{ID: "42", Kind: "user", Traits: traits}}, report.DiscreteEvents.CapturedContexts)
+	require.Empty(t, report.AggregatedEvents.InvalidContext)
+}
+
+func TestAContextOverTheIdentifierLimitIsEvaluatedWithAndCountedOncePerEvaluationInsteadOfCapturedWithoutALog(t *testing.T) {
+	t.Parallel()
+	identifier := strings.Repeat("é", 257)
+	server := startSDKServer(t, fullPayload(boolConfigTrueWhen("long-identifier-banner", identifierEquals(identifier))).json())
+	client, records := newLoggedClient(t, server)
+	waitForReady(t, client)
+
+	first := client.BoolValue("long-identifier-banner", false, configdirector.UserContext{ID: identifier})
+	second := client.BoolValue("long-identifier-banner", false, configdirector.UserContext{ID: identifier})
+
+	require.True(t, first)
+	require.True(t, second)
+	report := reportAfterClosing(t, client, server)
+	require.Empty(t, report.DiscreteEvents.CapturedContexts)
+	require.Equal(t, 0, report.DroppedEvents.CapturedContexts)
+	require.Len(t, report.AggregatedEvents.InvalidContext, 1)
+	requireRFC3339Millis(t, report.AggregatedEvents.InvalidContext[0].StartTime)
+	requireRFC3339Millis(t, report.AggregatedEvents.InvalidContext[0].EndTime)
+	require.Equal(t, 2, report.AggregatedEvents.InvalidContext[0].Count)
+	require.Equal(t, invalidContextEvent{Reason: "identifier-too-long"}, report.AggregatedEvents.InvalidContext[0].Event)
+	event := onlyEventOf(t, report)
+	require.Equal(t, 2, event.Count)
+	require.Equal(t, new(identifier), event.Event.ContextID)
+	require.Equal(t, new("user"), event.Event.ContextKind)
+	require.Empty(t, recordsAt(slog.LevelWarn, records()))
+	require.Empty(t, recordsAt(slog.LevelError, records()))
+}
+
+func TestAContextWithANameOf257CharactersIsCountedAsNameTooLongInsteadOfCaptured(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, standardPayload())
+
+	client.BoolValue("new-checkout", false, configdirector.UserContext{ID: "42", Name: strings.Repeat("ñ", 257)})
+
+	report := reportAfterClosing(t, client, server)
+	require.Empty(t, report.DiscreteEvents.CapturedContexts)
+	require.Len(t, report.AggregatedEvents.InvalidContext, 1)
+	require.Equal(t, 1, report.AggregatedEvents.InvalidContext[0].Count)
+	require.Equal(t, invalidContextEvent{Reason: "name-too-long"}, report.AggregatedEvents.InvalidContext[0].Event)
+	require.Equal(t, new("42"), onlyEventOf(t, report).Event.ContextID)
+}
+
+func TestAContextWithTraitsOf65537BytesIsEvaluatedWithThoseTraitsAndCountedAsTraitsTooLargeInsteadOfCaptured(t *testing.T) {
+	t.Parallel()
+	server := startSDKServer(t, fullPayload(boolConfigTrueWhen("enterprise-banner", traitEquals("/plan", "enterprise"))).json())
+	client, records := newLoggedClient(t, server)
+	waitForReady(t, client)
+	traits := map[string]any{"plan": "enterprise", "note": strings.Repeat("x", 65_537-len(`{"note":"","plan":"enterprise"}`))}
+
+	banner := client.BoolValue("enterprise-banner", false, configdirector.UserContext{ID: "42", Traits: traits})
+
+	require.True(t, banner)
+	report := reportAfterClosing(t, client, server)
+	require.Empty(t, report.DiscreteEvents.CapturedContexts)
+	require.Len(t, report.AggregatedEvents.InvalidContext, 1)
+	require.Equal(t, 1, report.AggregatedEvents.InvalidContext[0].Count)
+	require.Equal(t, invalidContextEvent{Reason: "traits-too-large"}, report.AggregatedEvents.InvalidContext[0].Event)
+	require.Equal(t, new("42"), onlyEventOf(t, report).Event.ContextID)
+	require.Empty(t, recordsAt(slog.LevelWarn, records()))
+	require.Empty(t, recordsAt(slog.LevelError, records()))
+}
+
+func TestInvalidContextSubmissionsOverASizeLimitAreCountedFromTheFirstOneRecorded(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, standardPayload())
+
+	client.BoolValue("new-checkout", false, configdirector.UserContext{ID: "42", Name: strings.Repeat("ñ", 257)})
+	time.Sleep(50 * time.Millisecond)
+	client.BoolValue("new-checkout", false, configdirector.UserContext{ID: "42", Name: strings.Repeat("ñ", 257)})
+
+	entry := reportAfterClosing(t, client, server).AggregatedEvents.InvalidContext[0]
+	startTime, err := time.Parse(time.RFC3339, entry.StartTime)
+	require.NoError(t, err)
+	endTime, err := time.Parse(time.RFC3339, entry.EndTime)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, endTime.Sub(startTime), 50*time.Millisecond)
+}
+
+func TestAContextOverTheIdentifierAndTheTraitsLimitsIsCountedAsIdentifierTooLong(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, standardPayload())
+
+	client.BoolValue("new-checkout", false, configdirector.UserContext{ID: strings.Repeat("é", 257), Traits: traitsOfJSONBytes(65_537)})
+
+	report := reportAfterClosing(t, client, server)
+	require.Len(t, report.AggregatedEvents.InvalidContext, 1)
+	require.Equal(t, invalidContextEvent{Reason: "identifier-too-long"}, report.AggregatedEvents.InvalidContext[0].Event)
+}
+
 func TestFillingTheEvaluationQueuePastItsShareDropsTheOldestAndCountsThem(t *testing.T) {
 	t.Parallel()
 	server := startSDKServer(t, standardPayload().json())

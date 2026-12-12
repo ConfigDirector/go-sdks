@@ -57,10 +57,10 @@ func (metaContext MetaContext) userAgent() string {
 	return metaContext.SDKName + "/" + metaContext.SDKVersion
 }
 
-// PostJSON sends body as JSON to endpoint, reads the answer to its end and closes it so the
-// connection can be reused, and returns the answer's status.
-func (options Options) PostJSON(ctx context.Context, endpoint string, body any) (int, error) {
-	request, err := options.jsonRequest(ctx, endpoint, body)
+// PostJSON sends body, a JSON document already written out, to endpoint, reads the answer to its
+// end and closes it so the connection can be reused, and returns the answer's status.
+func (options Options) PostJSON(ctx context.Context, endpoint string, body []byte) (int, error) {
+	request, err := options.encodedJSONRequest(ctx, endpoint, body)
 	if err != nil {
 		return 0, err
 	}
@@ -89,7 +89,11 @@ func (options Options) jsonRequest(ctx context.Context, endpoint string, body an
 	if err != nil {
 		return nil, err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
+	return options.encodedJSONRequest(ctx, endpoint, encoded)
+}
+
+func (options Options) encodedJSONRequest(ctx context.Context, endpoint string, body []byte) (*http.Request, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

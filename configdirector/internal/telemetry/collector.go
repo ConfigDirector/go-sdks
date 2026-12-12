@@ -43,9 +43,12 @@ type Options struct {
 // evaluations and 30% distinct contexts, freed by every report. When a share is full the oldest
 // entry is dropped and counted in the next report. Invalid context submissions are held as at
 // most DistinctContextKindSampleLimit context kind samples with their counts plus one count for
-// the rest, freed by every report too. Tracked events are held apart from those, at most 1,000
-// between reports, each already written out with its details of at most 1 KB, and freed by every
-// report. A refusal of a report as too large discards that report with a warning. Any other fatal
+// the rest and one for each context size limit, freed by every report too. Tracked events are held
+// apart from those, at most 1,000 between reports, each already written out with its details of
+// at most 1 KB, and freed by every report. A report is at most 10,485,760 bytes: it holds the
+// tracked events first, then the evaluations, then the captured contexts, and what does not fit is
+// dropped, counted in that report and named in one warning. A refusal of a report as too large
+// discards that report with a warning. Any other fatal
 // refusal from the SDK server, a 4xx other than 429, stops collection for good with one error log;
 // invalid context submissions made after that are still held, within the same bound, so that each
 // distinct context kind is logged at most once more, and are never sent.
@@ -65,6 +68,12 @@ type Collector struct {
 
 // Start creates a Collector and starts its reporting goroutine.
 func Start(options Options) *Collector {
+	collector := newCollector(options)
+	go collector.run()
+	return collector
+}
+
+func newCollector(options Options) *Collector {
 	evaluationLimit := options.EventQueueLimit * evaluationShareTenths / 10
 	collector := &Collector{
 		reporter:        newHTTPReporter(options.Transport),
@@ -77,26 +86,37 @@ func Start(options Options) *Collector {
 		done:            make(chan struct{}),
 	}
 	collector.collecting.Store(true)
-	go collector.run()
 	return collector
 }
 
-// Record queues one evaluation, and captures context when it has an ID and is not anonymous. It
-// is on the client's reading path and returns without doing any appreciable work; the digests
-// a report needs are computed when it is sent.
+// Record queues one evaluation, and captures context when it has an ID, is not anonymous and is
+// within the context size limits; a context over one of them is counted as an invalid context
+// submission instead, and the evaluation still names it. It is on the client's reading path, and
+// measuring the context's traits as JSON is the only appreciable work it does; the digests a
+// report needs are computed when it is sent.
 func (collector *Collector) Record(evaluation Evaluation, context Context) {
 	if !collector.collecting.Load() {
 		return
 	}
 
+	now := time.Now()
 	event := evaluatedConfigEvent{evaluation: evaluation}
 	if context.identified() {
 		event.contextID = context.ID
 		event.contextKind = context.Kind
-		context.Traits = maps.Clone(context.Traits)
-		collector.contexts.add(context)
+		collector.capture(context, now)
 	}
-	collector.evaluations.push(event, time.Now())
+	collector.evaluations.push(event, now)
+}
+
+func (collector *Collector) capture(context Context, now time.Time) {
+	if sizeLimitReason, overASizeLimit := firstSizeLimitPassedBy(context); overASizeLimit {
+		collector.invalidContexts.recordOverSizeLimit(sizeLimitReason, now)
+		return
+	}
+
+	context.Traits = maps.Clone(context.Traits)
+	collector.contexts.add(context)
 }
 
 // RecordInvalidContext counts one evaluation that was supplied a context with an invalid

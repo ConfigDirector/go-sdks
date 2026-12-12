@@ -39,20 +39,20 @@ type invalidContextSubmissions struct {
 	countsBySample         map[string]int
 	sampleOrder            []string
 	countBeyondSampleLimit int
+	countsBySizeLimit      map[contextSizeLimitReason]int
+	sizeLimitOrder         []contextSizeLimitReason
 	startTime              time.Time
 }
 
 func newInvalidContextSubmissions() *invalidContextSubmissions {
-	return &invalidContextSubmissions{countsBySample: map[string]int{}}
+	return &invalidContextSubmissions{countsBySample: map[string]int{}, countsBySizeLimit: map[contextSizeLimitReason]int{}}
 }
 
 func (submissions *invalidContextSubmissions) record(contextKindSample string, now time.Time) InvalidContextRecording {
 	submissions.mutex.Lock()
 	defer submissions.mutex.Unlock()
 
-	if len(submissions.sampleOrder) == 0 && submissions.countBeyondSampleLimit == 0 {
-		submissions.startTime = now
-	}
+	submissions.startBatchIfEmptyLocked(now)
 	if _, sampled := submissions.countsBySample[contextKindSample]; sampled {
 		submissions.countsBySample[contextKindSample]++
 		return InvalidContextAlreadySampled
@@ -69,8 +69,30 @@ func (submissions *invalidContextSubmissions) record(contextKindSample string, n
 	return InvalidContextBeyondSamples
 }
 
+func (submissions *invalidContextSubmissions) recordOverSizeLimit(reason contextSizeLimitReason, now time.Time) {
+	submissions.mutex.Lock()
+	defer submissions.mutex.Unlock()
+
+	submissions.startBatchIfEmptyLocked(now)
+	if _, counted := submissions.countsBySizeLimit[reason]; !counted {
+		submissions.sizeLimitOrder = append(submissions.sizeLimitOrder, reason)
+	}
+	submissions.countsBySizeLimit[reason]++
+}
+
+func (submissions *invalidContextSubmissions) startBatchIfEmptyLocked(now time.Time) {
+	if submissions.isEmptyLocked() {
+		submissions.startTime = now
+	}
+}
+
+func (submissions *invalidContextSubmissions) isEmptyLocked() bool {
+	return len(submissions.sampleOrder) == 0 && submissions.countBeyondSampleLimit == 0 && len(submissions.sizeLimitOrder) == 0
+}
+
 type invalidContextEntry struct {
 	count             int
+	reason            string
 	contextKindSample string
 	sampled           bool
 }
@@ -85,15 +107,18 @@ func (submissions *invalidContextSubmissions) takeBatch(now time.Time) invalidCo
 	submissions.mutex.Lock()
 	defer submissions.mutex.Unlock()
 
-	batch := invalidContextBatch{startTime: submissions.startTime, endTime: now, entries: make([]invalidContextEntry, 0, len(submissions.sampleOrder)+1)}
-	if len(submissions.sampleOrder) == 0 && submissions.countBeyondSampleLimit == 0 {
+	batch := invalidContextBatch{startTime: submissions.startTime, endTime: now, entries: make([]invalidContextEntry, 0, len(submissions.sampleOrder)+1+len(submissions.sizeLimitOrder))}
+	if submissions.isEmptyLocked() {
 		batch.startTime = now
 	}
 	for _, contextKindSample := range submissions.sampleOrder {
-		batch.entries = append(batch.entries, invalidContextEntry{count: submissions.countsBySample[contextKindSample], contextKindSample: contextKindSample, sampled: true})
+		batch.entries = append(batch.entries, invalidContextEntry{count: submissions.countsBySample[contextKindSample], reason: invalidContextKindReason, contextKindSample: contextKindSample, sampled: true})
 	}
 	if submissions.countBeyondSampleLimit > 0 {
-		batch.entries = append(batch.entries, invalidContextEntry{count: submissions.countBeyondSampleLimit})
+		batch.entries = append(batch.entries, invalidContextEntry{count: submissions.countBeyondSampleLimit, reason: invalidContextKindReason})
+	}
+	for _, reason := range submissions.sizeLimitOrder {
+		batch.entries = append(batch.entries, invalidContextEntry{count: submissions.countsBySizeLimit[reason], reason: string(reason)})
 	}
 	submissions.resetLocked()
 	return batch
@@ -109,10 +134,12 @@ func (submissions *invalidContextSubmissions) resetLocked() {
 	clear(submissions.countsBySample)
 	submissions.sampleOrder = nil
 	submissions.countBeyondSampleLimit = 0
+	clear(submissions.countsBySizeLimit)
+	submissions.sizeLimitOrder = nil
 }
 
 func (entry invalidContextEntry) wire() wireInvalidContextEvent {
-	event := wireInvalidContextEvent{Reason: invalidContextKindReason}
+	event := wireInvalidContextEvent{Reason: entry.reason}
 	if entry.sampled {
 		event.KindSample = &entry.contextKindSample
 	}

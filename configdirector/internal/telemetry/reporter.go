@@ -2,6 +2,8 @@ package telemetry
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -29,27 +31,16 @@ func (report eventReport) isEmpty() bool {
 	return len(report.evaluations) == 0 && len(report.contexts) == 0 && report.droppedEvaluations == 0 && report.droppedContexts == 0 && len(report.invalidContexts.entries) == 0 && len(report.trackedEvents) == 0
 }
 
-func (report eventReport) wire(serverSDKKey string, metaContext transport.MetaContext) wireReport {
+func (report eventReport) wireHolding(serverSDKKey string, metaContext transport.MetaContext, evaluations []json.RawMessage, capturedContexts []json.RawMessage, dropped wireDroppedEvents) wireReport {
 	wire := wireReport{
 		ServerSDKKey:   serverSDKKey,
 		MetaContext:    metaContext,
-		DiscreteEvents: wireDiscreteEvents{CapturedContexts: make([]wireContext, 0, len(report.contexts)), TrackedEvents: report.trackedEvents},
+		DiscreteEvents: wireDiscreteEvents{CapturedContexts: capturedContexts, TrackedEvents: report.trackedEvents},
 		AggregatedEvents: wireAggregatedEvents{
-			EvaluatedConfig: make([]wireAggregatedEvent, 0, len(report.evaluations)),
+			EvaluatedConfig: evaluations,
 			InvalidContext:  make([]wireAggregatedInvalidContext, 0, len(report.invalidContexts.entries)),
 		},
-		DroppedEvents: wireDroppedEvents{EvaluatedConfig: report.droppedEvaluations, CapturedContexts: report.droppedContexts},
-	}
-	for _, captured := range report.contexts {
-		wire.DiscreteEvents.CapturedContexts = append(wire.DiscreteEvents.CapturedContexts, captured.wire())
-	}
-	for _, aggregated := range report.evaluations {
-		wire.AggregatedEvents.EvaluatedConfig = append(wire.AggregatedEvents.EvaluatedConfig, wireAggregatedEvent{
-			StartTime: wireTime(report.startTime),
-			EndTime:   wireTime(report.endTime),
-			Count:     aggregated.count,
-			Event:     aggregated.event.wire(),
-		})
+		DroppedEvents: dropped,
 	}
 	for _, entry := range report.invalidContexts.entries {
 		wire.AggregatedEvents.InvalidContext = append(wire.AggregatedEvents.InvalidContext, wireAggregatedInvalidContext{
@@ -62,6 +53,15 @@ func (report eventReport) wire(serverSDKKey string, metaContext transport.MetaCo
 	return wire
 }
 
+func (report eventReport) evaluationJSONOf(aggregated aggregatedEvent) ([]byte, error) {
+	return transport.JSONWithoutHTMLEscaping(wireAggregatedEvent{
+		StartTime: wireTime(report.startTime),
+		EndTime:   wireTime(report.endTime),
+		Count:     aggregated.count,
+		Event:     aggregated.event.wire(),
+	})
+}
+
 type wireReport struct {
 	ServerSDKKey     string                `json:"serverSdkKey"`
 	MetaContext      transport.MetaContext `json:"metaContext"`
@@ -71,12 +71,12 @@ type wireReport struct {
 }
 
 type wireDiscreteEvents struct {
-	CapturedContexts []wireContext      `json:"capturedContexts"`
+	CapturedContexts []json.RawMessage  `json:"capturedContexts"`
 	TrackedEvents    []wireTrackedEvent `json:"trackedEvents"`
 }
 
 type wireAggregatedEvents struct {
-	EvaluatedConfig []wireAggregatedEvent          `json:"evaluatedConfig"`
+	EvaluatedConfig []json.RawMessage              `json:"evaluatedConfig"`
 	InvalidContext  []wireAggregatedInvalidContext `json:"invalidContext"`
 }
 
@@ -147,9 +147,7 @@ func (reporter *httpReporter) send(report eventReport) reportOutcome {
 		return reportRefusedForGood
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
-	defer cancel()
-	status, err := reporter.options.PostJSON(ctx, reporter.endpoint, report.wire(reporter.options.SDKKey, reporter.options.MetaContext))
+	boundedReport, status, err := reporter.post(report)
 	if err != nil {
 		logger.Warn("Sending the telemetry report failed; the events in it are discarded", slog.Any("cause", err))
 		return reportFailed
@@ -158,7 +156,7 @@ func (reporter *httpReporter) send(report eventReport) reportOutcome {
 	outcome := outcomeOfStatus(status)
 	switch outcome {
 	case reportSent:
-		logger.Debug("Sent a telemetry report", slog.Int("evaluations", len(report.evaluations)), slog.Int("contexts", len(report.contexts)), slog.Int("invalidContexts", len(report.invalidContexts.entries)), slog.Int("trackedEvents", len(report.trackedEvents)))
+		logger.Debug("Sent a telemetry report", slog.Int("evaluations", boundedReport.evaluationEntriesHeld), slog.Int("contexts", boundedReport.capturedContextsHeld), slog.Int("invalidContexts", len(report.invalidContexts.entries)), slog.Int("trackedEvents", len(report.trackedEvents)))
 	case reportRefusedForGood:
 		logger.Error("The SDK server refused the telemetry report; no more telemetry is sent", slog.Int("status", status), slog.String("detail", http.StatusText(status)))
 	case reportFailed:
@@ -166,4 +164,31 @@ func (reporter *httpReporter) send(report eventReport) reportOutcome {
 	case reportSkippedEmpty:
 	}
 	return outcome
+}
+
+func (reporter *httpReporter) post(report eventReport) (boundedTelemetryReport, int, error) {
+	boundedReport, err := reporter.boundedReportOf(report)
+	if err != nil {
+		return boundedTelemetryReport{}, 0, err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+	status, err := reporter.options.PostJSON(ctx, reporter.endpoint, boundedReport.body)
+	return boundedReport, status, err
+}
+
+func (reporter *httpReporter) boundedReportOf(report eventReport) (boundedTelemetryReport, error) {
+	boundedReport, err := boundTelemetryReport(report, reporter.options.SDKKey, reporter.options.MetaContext)
+	if err != nil {
+		return boundedTelemetryReport{}, err
+	}
+	if boundedReport.leftEntriesOut() {
+		reporter.options.Logger.Warn(
+			fmt.Sprintf("The telemetry report reached the telemetry report size limit of %d bytes; the evaluations and captured contexts that did not fit were not reported", telemetryReportSizeLimitBytes),
+			slog.Int("evaluationsNotReported", boundedReport.evaluationsLeftOut),
+			slog.Int("capturedContextsNotReported", boundedReport.capturedContextsLeftOut),
+		)
+	}
+	return boundedReport, nil
 }

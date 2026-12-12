@@ -1,5 +1,7 @@
 package telemetry
 
+import "github.com/ConfigDirector/go-sdks/configdirector/internal/transport"
+
 // Evaluation is one config read as telemetry records it.
 type Evaluation struct {
 	// Key is the config's key.
@@ -56,8 +58,8 @@ func (context Context) identified() bool {
 	return context.ID != "" && !context.Anonymous
 }
 
-func (context Context) wire() wireContext {
-	return wireContext{ID: context.ID, Kind: context.Kind, Name: context.Name, Traits: context.Traits}
+func (context Context) wireJSON() ([]byte, error) {
+	return transport.JSONWithoutHTMLEscaping(wireContext{ID: context.ID, Kind: context.Kind, Name: context.Name, Traits: context.Traits})
 }
 
 func (context Context) identity() contextIdentity {
