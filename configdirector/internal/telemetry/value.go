@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
-	"unicode/utf8"
+	"unicode/utf16"
 
 	"github.com/ConfigDirector/go-sdks/configdirector/internal/evaluation"
 	"github.com/ConfigDirector/go-sdks/configdirector/internal/transport"
@@ -37,7 +37,7 @@ func ValueOf(value any, asJSON bool, serverValueID string) Value {
 }
 
 func (value Value) travelsByID() bool {
-	return value.document || isLong(value.text)
+	return value.document || isTooLongToReportAsText(value.text)
 }
 
 func (value Value) wire() wireValue {
@@ -91,6 +91,17 @@ func documentText(value any) string {
 	return string(compact)
 }
 
-func isLong(text string) bool {
-	return len(text) > maxInlineValueLength && utf8.RuneCountInString(text) > maxInlineValueLength
+func isTooLongToReportAsText(text string) bool {
+	return len(text) > maxInlineValueLength && hasMoreUTF16CodeUnitsThan(maxInlineValueLength, text)
+}
+
+func hasMoreUTF16CodeUnitsThan(maximum int, text string) bool {
+	codeUnitsCounted := 0
+	for _, character := range text {
+		codeUnitsCounted += utf16.RuneLen(character)
+		if codeUnitsCounted > maximum {
+			return true
+		}
+	}
+	return false
 }

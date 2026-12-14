@@ -534,6 +534,46 @@ func TestAValueOfExactly500CharactersTravelsInline(t *testing.T) {
 	require.Equal(t, inline(exact), event.EvaluatedValue)
 }
 
+func TestADefaultOf250EmojiIs500UTF16CodeUnitsAndTravelsInline(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, standardPayload())
+
+	client.StringValue("unknown-key", strings.Repeat("😀", 250), noUser)
+
+	event := onlyEventOf(t, reportAfterClosing(t, client, server)).Event
+	require.Equal(t, inline(strings.Repeat("😀", 250)), event.DefaultValue)
+}
+
+func TestADefaultOf499XAndOneEmojiIs501UTF16CodeUnitsAndTravelsAsItsDigest(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, standardPayload())
+
+	client.StringValue("unknown-key", strings.Repeat("x", 499)+"😀", noUser)
+
+	event := onlyEventOf(t, reportAfterClosing(t, client, server)).Event
+	require.Equal(t, byID("1vCVAH3XJ2eck5t7qIQbSE"), event.DefaultValue)
+}
+
+func TestADefaultOf500EAcuteTravelsInline(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, standardPayload())
+
+	client.StringValue("unknown-key", strings.Repeat("é", 500), noUser)
+
+	event := onlyEventOf(t, reportAfterClosing(t, client, server)).Event
+	require.Equal(t, inline(strings.Repeat("é", 500)), event.DefaultValue)
+}
+
+func TestADefaultOf501EAcuteTravelsAsItsDigest(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, standardPayload())
+
+	client.StringValue("unknown-key", strings.Repeat("é", 501), noUser)
+
+	event := onlyEventOf(t, reportAfterClosing(t, client, server)).Event
+	require.Equal(t, byID("2blrIABrK4BOH6Wsh0Etpf"), event.DefaultValue)
+}
+
 func TestAnIdentifiedContextIsCapturedOnceAcrossItsReads(t *testing.T) {
 	t.Parallel()
 	client, server := newReadyClientAgainst(t, standardPayload())
