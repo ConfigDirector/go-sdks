@@ -1,4 +1,4 @@
 package configdirectoropenfeature
 
 // Version is the version of this provider module.
-const Version = "0.5.1"
+const Version = "0.6.0"

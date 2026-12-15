@@ -1,5 +1,5 @@
-github.com/ConfigDirector/go-sdks/configdirector v0.5.1 h1:+5gdy4AyaVyTMpj8rRLNYt9SaMdknjpImPQl0vHmi0s=
-github.com/ConfigDirector/go-sdks/configdirector v0.5.1/go.mod h1:x94DDgPIZULC6jXEYjupuQyjAR3H6uq9eVfs8HNvnAw=
+github.com/ConfigDirector/go-sdks/configdirector v0.6.0 h1:HjWZqMuJ6jbzl9sAh7pFkbHDUSWC1Ir4oPAE02Vyb9M=
+github.com/ConfigDirector/go-sdks/configdirector v0.6.0/go.mod h1:x94DDgPIZULC6jXEYjupuQyjAR3H6uq9eVfs8HNvnAw=
 github.com/ConfigDirector/go-sdks/configdirector-openfeature v0.5.1 h1:rHtEE1HkicG1tVRgeAYn9Djz0e25K1qRsmEEFC9Obwg=
 github.com/ConfigDirector/go-sdks/configdirector-openfeature v0.5.1/go.mod h1:1KfgMAIb0H8EhSqBhpcMvilZsO4XXZlXln+JNN2Wibo=
 github.com/bytedance/gopkg v0.1.3 h1:TPBSwH8RsouGCBcMBktLt1AymVo2TVsBVCY4b6TnZ/M=
