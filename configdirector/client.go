@@ -92,7 +92,12 @@ func (client *Client) attach(hooks Hooks) {
 // ctx ends, whichever comes first. It returns nil once the client is ready, the context's error
 // when ctx ended first, context.DeadlineExceeded when the connection timeout elapsed first, and
 // ErrClientClosed when the client was closed. An error only says that the wait ended: the client
-// keeps connecting in the background and becomes ready when config state arrives.
+// keeps connecting in the background and becomes ready when config state arrives. When
+// ConfigDirector rejects the connection, answering with a 4xx status other than 429 such as a 401
+// for an SDK key it does not accept, the client logs an error naming the status and the next wait
+// and tries again on the rejection schedule: after 1, 2, 4, 8, 16 and 32 minutes, then every 60
+// minutes, each wait drawn between half its step and the whole step. Each later rejection in a
+// row logs a warning, and the schedule starts over once a stream opens or a poll is accepted.
 func (client *Client) WaitForReady(ctx context.Context) error {
 	if client.Ready() {
 		return nil

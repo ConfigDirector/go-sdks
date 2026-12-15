@@ -107,25 +107,31 @@ func (moment wireTime) MarshalJSON() ([]byte, error) {
 	return []byte(`"` + time.Time(moment).UTC().Format("2006-01-02T15:04:05.000Z") + `"`), nil
 }
 
-type reportOutcome int
+type reportOutcomeKind int
 
 const (
-	reportSkippedEmpty reportOutcome = iota
+	reportSkippedEmpty reportOutcomeKind = iota
 	reportSent
 	reportFailed
-	reportRefusedForGood
+	reportRejected
+	reportURLUnusable
 )
+
+type reportOutcome struct {
+	kind             reportOutcomeKind
+	rejectionInWords string
+}
 
 func outcomeOfStatus(status int) reportOutcome {
 	switch {
 	case status >= 200 && status < 300:
-		return reportSent
+		return reportOutcome{kind: reportSent}
 	case status == http.StatusRequestEntityTooLarge:
-		return reportFailed
-	case transport.IsFatalStatus(status):
-		return reportRefusedForGood
+		return reportOutcome{kind: reportFailed}
+	case transport.IsRejectionStatus(status):
+		return reportOutcome{kind: reportRejected, rejectionInWords: fmt.Sprintf("status %d", status)}
 	default:
-		return reportFailed
+		return reportOutcome{kind: reportFailed}
 	}
 }
 
@@ -144,24 +150,22 @@ func (reporter *httpReporter) send(report eventReport) reportOutcome {
 	logger := reporter.options.Logger
 	if reporter.endpointErr != nil {
 		logger.Error("The telemetry URL is not usable; no telemetry is sent", slog.Any("cause", reporter.endpointErr))
-		return reportRefusedForGood
+		return reportOutcome{kind: reportURLUnusable}
 	}
 
 	boundedReport, status, err := reporter.post(report)
 	if err != nil {
 		logger.Warn("Sending the telemetry report failed; the events in it are discarded", slog.Any("cause", err))
-		return reportFailed
+		return reportOutcome{kind: reportFailed}
 	}
 
 	outcome := outcomeOfStatus(status)
-	switch outcome {
+	switch outcome.kind {
 	case reportSent:
 		logger.Debug("Sent a telemetry report", slog.Int("evaluations", boundedReport.evaluationEntriesHeld), slog.Int("contexts", boundedReport.capturedContextsHeld), slog.Int("invalidContexts", len(report.invalidContexts.entries)), slog.Int("trackedEvents", len(report.trackedEvents)))
-	case reportRefusedForGood:
-		logger.Error("The SDK server refused the telemetry report; no more telemetry is sent", slog.Int("status", status), slog.String("detail", http.StatusText(status)))
 	case reportFailed:
 		logger.Warn("The SDK server answered the telemetry report with an error; the events in it are discarded", slog.Int("status", status))
-	case reportSkippedEmpty:
+	case reportRejected, reportSkippedEmpty, reportURLUnusable:
 	}
 	return outcome
 }

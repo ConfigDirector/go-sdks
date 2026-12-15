@@ -30,8 +30,10 @@ type recordedRequest struct {
 
 type sdkServer struct {
 	*httptest.Server
+	httpClient       *http.Client
 	polls            chan recordedRequest
 	telemetryReports chan []byte
+	rejectionsInTurn chan int
 }
 
 func startSDKServer(t *testing.T) *sdkServer {
@@ -41,7 +43,14 @@ func startSDKServer(t *testing.T) *sdkServer {
 
 func startSDKServerServing(t *testing.T, payload string) *sdkServer {
 	t.Helper()
-	server := &sdkServer{polls: make(chan recordedRequest, 16), telemetryReports: make(chan []byte, 16)}
+	server := serveSDKServer(payload, httptest.NewServer)
+	server.httpClient = server.Client()
+	t.Cleanup(server.Close)
+	return server
+}
+
+func serveSDKServer(payload string, serve func(http.Handler) *httptest.Server) *sdkServer {
+	server := &sdkServer{polls: make(chan recordedRequest, 16), telemetryReports: make(chan []byte, 16), rejectionsInTurn: make(chan int, 16)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+pollingPath, func(writer http.ResponseWriter, request *http.Request) {
 		var body struct {
@@ -49,6 +58,12 @@ func startSDKServerServing(t *testing.T, payload string) *sdkServer {
 		}
 		_ = json.NewDecoder(request.Body).Decode(&body)
 		server.polls <- recordedRequest{userAgent: request.Header.Get("User-Agent"), metaContext: body.MetaContext}
+		select {
+		case status := <-server.rejectionsInTurn:
+			writer.WriteHeader(status)
+			return
+		default:
+		}
 		writer.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(writer, payload)
 	})
@@ -57,15 +72,18 @@ func startSDKServerServing(t *testing.T, payload string) *sdkServer {
 		server.telemetryReports <- report
 		writer.WriteHeader(http.StatusNoContent)
 	})
-	server.Server = httptest.NewServer(mux)
-	t.Cleanup(server.Close)
+	server.Server = serve(mux)
 	return server
+}
+
+func (server *sdkServer) rejectTheNextPollWith(status int) {
+	server.rejectionsInTurn <- status
 }
 
 func (server *sdkServer) options() configdirector.Options {
 	return configdirector.Options{
 		SDKKey:     "test-server-sdk-key",
-		Connection: configdirector.ConnectionOptions{Mode: configdirector.ConnectionModePolling, URL: server.URL, HTTPClient: server.Client()},
+		Connection: configdirector.ConnectionOptions{Mode: configdirector.ConnectionModePolling, URL: server.URL, HTTPClient: server.httpClient},
 	}
 }
 

@@ -35,7 +35,7 @@ client := openfeature.NewClient("checkout")
 newCheckout := client.Boolean(ctx, "new-checkout", false, openfeature.EvaluationContext{})
 ```
 
-`SetProviderAndWait` waits up to the connection timeout, 3 seconds by default, for config to arrive. If none arrives in time, or ConfigDirector rejects the server SDK key, it returns an error wrapping a `*openfeature.ProviderInitError` with the error code `PROVIDER_NOT_READY`, and OpenFeature reports `ErrorState`. Evaluations then return their in-code default values with `PROVIDER_NOT_READY`. After a timeout the provider keeps connecting, and OpenFeature reports `ReadyState` once config arrives.
+`SetProviderAndWait` waits up to the connection timeout, 3 seconds by default, for config to arrive. If none arrives in time, or ConfigDirector rejects the server SDK key, it returns an error wrapping a `*openfeature.ProviderInitError` with the error code `PROVIDER_NOT_READY`, and OpenFeature reports `ErrorState`. Evaluations then return their in-code default values with `PROVIDER_NOT_READY`. Either way the provider keeps connecting, and OpenFeature reports `ReadyState` once config arrives. After a rejection it tries again on the rejection schedule: after 1, 2, 4, 8, 16 and 32 minutes, then every 60 minutes, so the provider recovers without a restart once the cause is repaired.
 
 The example above handles the error by logging it and starting on in-code default values. To start without waiting for ConfigDirector, call `openfeature.SetProvider(provider)` instead, which initializes the provider in the background.
 

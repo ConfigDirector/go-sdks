@@ -137,7 +137,7 @@ func TestAReportOfTheLargestEntriesTheQueuesHoldAtEventQueueLimit100000IsSentInA
 
 	outcome := collector.flush()
 
-	require.Equal(t, reportSent, outcome)
+	require.Equal(t, reportSent, outcome.kind)
 	body := server.onlyBodyReceived(t)
 	require.LessOrEqual(t, len(body), 10_485_760)
 	require.Greater(t, len(body), 10_000_000)
@@ -180,7 +180,7 @@ func TestAnAggregatedEntryLeftOutWholeIsCountedByTheEvaluationsItStoodFor(t *tes
 
 	outcome := collector.flush()
 
-	require.Equal(t, reportSent, outcome)
+	require.Equal(t, reportSent, outcome.kind)
 	body := server.onlyBodyReceived(t)
 	require.LessOrEqual(t, len(body), 10_485_760)
 	sent := sentReportOf(t, body)

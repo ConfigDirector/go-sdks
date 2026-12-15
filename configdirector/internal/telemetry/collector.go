@@ -3,6 +3,7 @@
 package telemetry
 
 import (
+	"fmt"
 	"log/slog"
 	"maps"
 	"sync"
@@ -47,11 +48,15 @@ type Options struct {
 // apart from those, at most 1,000 between reports, each already written out with its details of
 // at most 1 KB, and freed by every report. A report is at most 10,485,760 bytes: it holds the
 // tracked events first, then the evaluations, then the captured contexts, and what does not fit is
-// dropped, counted in that report and named in one warning. A refusal of a report as too large
-// discards that report with a warning. Any other fatal
-// refusal from the SDK server, a 4xx other than 429, stops collection for good with one error log;
-// invalid context submissions made after that are still held, within the same bound, so that each
-// distinct context kind is logged at most once more, and are never sent.
+// dropped, counted in that report and named in one warning. A 413 answer, a report too large,
+// discards that report with a warning. A report the SDK server rejects, with any other 4xx than
+// 429, pauses telemetry on the rejection schedule, counted by the reports rejected in a row and
+// started over once a report is accepted: the collector logs one warning naming the pause,
+// discards what it holds, collects and sends nothing for the pause, then collects again and
+// reports after the flush interval. A report rejected once Close was called logs a warning naming
+// the rejection and begins no pause. Invalid context submissions made during a pause are still
+// held, within the same bound, so that each distinct context kind is logged once for the pause,
+// and are discarded when it ends.
 type Collector struct {
 	reporter        *httpReporter
 	evaluations     *eventQueue
@@ -59,12 +64,22 @@ type Collector struct {
 	invalidContexts *invalidContextSubmissions
 	trackedEvents   *trackedEventQueue
 	flushInterval   time.Duration
+	randomFraction  func() float64
+	logger          *slog.Logger
 
-	collecting atomic.Bool
-	closing    chan struct{}
-	done       chan struct{}
-	closeOnce  sync.Once
+	collectionState atomic.Int32
+	closing         chan struct{}
+	done            chan struct{}
+	closeOnce       sync.Once
 }
+
+type collectionState int32
+
+const (
+	collectionCollecting collectionState = iota
+	collectionPausedAfterARejectedReport
+	collectionEnded
+)
 
 // Start creates a Collector and starts its reporting goroutine.
 func Start(options Options) *Collector {
@@ -82,10 +97,12 @@ func newCollector(options Options) *Collector {
 		invalidContexts: newInvalidContextSubmissions(),
 		trackedEvents:   newTrackedEventQueue(),
 		flushInterval:   options.FlushInterval,
+		randomFraction:  transport.RandomFraction,
+		logger:          options.Transport.Logger,
 		closing:         make(chan struct{}),
 		done:            make(chan struct{}),
 	}
-	collector.collecting.Store(true)
+	collector.collectionState.Store(int32(collectionCollecting))
 	return collector
 }
 
@@ -95,7 +112,7 @@ func newCollector(options Options) *Collector {
 // measuring the context's traits as JSON is the only appreciable work it does; the digests a
 // report needs are computed when it is sent.
 func (collector *Collector) Record(evaluation Evaluation, context Context) {
-	if !collector.collecting.Load() {
+	if !collector.isCollecting() {
 		return
 	}
 
@@ -129,22 +146,22 @@ func (collector *Collector) RecordInvalidContext(contextKindSample string) Inval
 
 // RecordTrackedEvent queues what a Track call was admitted as, for the next report.
 func (collector *Collector) RecordTrackedEvent(admission TrackedEventAdmission) {
-	if !collector.collecting.Load() {
+	if !collector.isCollecting() {
 		return
 	}
 
 	for _, warning := range collector.trackedEvents.add(admission) {
-		collector.reporter.options.Logger.Warn(string(warning) + furtherTrackedEventsAreNotLogged)
+		collector.logger.Warn(string(warning) + furtherTrackedEventsAreNotLogged)
 	}
 }
 
-// Close stops collecting and sends what was collected. It returns once that report is sent or
-// has failed, or after 5 seconds when a report already in flight holds it up; the reporting
-// goroutine then finishes in the background and ends with that report. Calling Close again
-// returns at once or waits out the same deadline.
+// Close stops collecting and sends what was collected, or nothing during a pause after a
+// rejected report. It returns once that report is sent or has failed, or after 5 seconds when a
+// report already in flight holds it up; the reporting goroutine then finishes in the background
+// and ends with that report. Calling Close again returns at once or waits out the same deadline.
 func (collector *Collector) Close() {
 	collector.closeOnce.Do(func() {
-		collector.collecting.Store(false)
+		collector.collectionState.Store(int32(collectionEnded))
 		close(collector.closing)
 	})
 
@@ -153,29 +170,112 @@ func (collector *Collector) Close() {
 	select {
 	case <-collector.done:
 	case <-timer.C:
-		collector.reporter.options.Logger.Warn("Closing the client did not wait for the last telemetry report; it finishes in the background", slog.Duration("closeTimeout", closeTimeout))
+		collector.logger.Warn("Closing the client did not wait for the last telemetry report; it finishes in the background", slog.Duration("closeTimeout", closeTimeout))
 	}
+}
+
+func (collector *Collector) isCollecting() bool {
+	return collectionState(collector.collectionState.Load()) == collectionCollecting
 }
 
 func (collector *Collector) run() {
 	defer close(collector.done)
 
 	delay := initialFlushDelay
+	rejectedReportsInARow := 0
 	for {
-		timer := time.NewTimer(delay)
-		select {
-		case <-timer.C:
-			if collector.flush() == reportRefusedForGood {
-				collector.stopCollecting()
+		closeCalledDuringTheWait := !collector.waitFor(delay)
+		outcome := outcomeOfAFlush(collector.flush(), collector.closed())
+		delay = collector.flushInterval
+		switch outcome.kind {
+		case flushAccepted:
+			rejectedReportsInARow = 0
+		case flushNotAccepted:
+		case flushRejected:
+			pause := transport.TelemetryPauseAfterARejectedReport(rejectedReportsInARow, collector.randomFraction())
+			rejectedReportsInARow = pause.RejectedReportsInARow
+			collector.pauseAfterARejectedReport(outcome.rejectionInWords, pause.Pause)
+			if !collector.waitFor(pause.Pause) {
+				collector.discardHeldTelemetry()
 				return
 			}
-			delay = collector.flushInterval
-		case <-collector.closing:
-			timer.Stop()
-			collector.flush()
+			collector.collectAgainAfterThePause()
+		case flushRejectedAfterClose:
+			collector.logger.Warn(fmt.Sprintf("A telemetry report was rejected with %s.", outcome.rejectionInWords))
+		case flushURLUnusable:
+			collector.endCollection()
+			return
+		}
+		if closeCalledDuringTheWait {
 			return
 		}
 	}
+}
+
+type flushOutcomeKind int
+
+const (
+	flushAccepted flushOutcomeKind = iota
+	flushNotAccepted
+	flushRejected
+	flushRejectedAfterClose
+	flushURLUnusable
+)
+
+type flushOutcome struct {
+	kind             flushOutcomeKind
+	rejectionInWords string
+}
+
+func outcomeOfAFlush(report reportOutcome, closed bool) flushOutcome {
+	switch report.kind {
+	case reportSent:
+		return flushOutcome{kind: flushAccepted}
+	case reportRejected:
+		return outcomeOfARejectedFlush(report.rejectionInWords, closed)
+	case reportURLUnusable:
+		return flushOutcome{kind: flushURLUnusable}
+	case reportSkippedEmpty, reportFailed:
+	}
+	return flushOutcome{kind: flushNotAccepted}
+}
+
+func outcomeOfARejectedFlush(rejectionInWords string, closed bool) flushOutcome {
+	if closed {
+		return flushOutcome{kind: flushRejectedAfterClose, rejectionInWords: rejectionInWords}
+	}
+	return flushOutcome{kind: flushRejected, rejectionInWords: rejectionInWords}
+}
+
+func (collector *Collector) waitFor(delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-collector.closing:
+		return false
+	}
+}
+
+func (collector *Collector) closed() bool {
+	select {
+	case <-collector.closing:
+		return true
+	default:
+		return false
+	}
+}
+
+func (collector *Collector) pauseAfterARejectedReport(rejectionInWords string, pause time.Duration) {
+	collector.collectionState.CompareAndSwap(int32(collectionCollecting), int32(collectionPausedAfterARejectedReport))
+	collector.discardHeldTelemetry()
+	collector.logger.Warn(fmt.Sprintf("A telemetry report was rejected with %s. Telemetry is paused for %s.", rejectionInWords, transport.WaitInWords(pause)))
+}
+
+func (collector *Collector) collectAgainAfterThePause() {
+	collector.collectionState.CompareAndSwap(int32(collectionPausedAfterARejectedReport), int32(collectionCollecting))
+	collector.discardHeldTelemetry()
 }
 
 func (collector *Collector) flush() reportOutcome {
@@ -193,13 +293,17 @@ func (collector *Collector) flush() reportOutcome {
 		trackedEvents:      collector.trackedEvents.takeBatch(),
 	}
 	if report.isEmpty() {
-		return reportSkippedEmpty
+		return reportOutcome{kind: reportSkippedEmpty}
 	}
 	return collector.reporter.send(report)
 }
 
-func (collector *Collector) stopCollecting() {
-	collector.collecting.Store(false)
+func (collector *Collector) endCollection() {
+	collector.collectionState.Store(int32(collectionEnded))
+	collector.discardHeldTelemetry()
+}
+
+func (collector *Collector) discardHeldTelemetry() {
 	collector.evaluations.clear()
 	collector.contexts.clear()
 	collector.invalidContexts.clear()

@@ -923,28 +923,7 @@ func TestCloseFlushesWhatWasCollectedBeforeTheFirstScheduledFlush(t *testing.T) 
 	require.Equal(t, "new-checkout", onlyEventOf(t, server.nextTelemetryReport(t)).Event.Key)
 }
 
-func TestAFatalStatusStopsTelemetryForGoodWithOneErrorLog(t *testing.T) {
-	t.Parallel()
-	server := startSDKServer(t, standardPayload().json())
-	server.answerTelemetryWith(http.StatusUnauthorized)
-	logger, records := newLogger()
-	options := server.options()
-	options.Telemetry.FlushInterval = 100 * time.Millisecond
-	options.Logger = logger
-	client := newClient(t, options)
-	waitForReady(t, client)
-
-	client.BoolValue("new-checkout", false, noUser)
-	awaitFor(t, server.telemetryRequests, firstScheduledFlushTimeout)
-	client.BoolValue("new-checkout", false, noUser)
-	expectNoTelemetry(t, server, time.Second)
-	require.NoError(t, client.Close())
-
-	expectNoTelemetry(t, server, 200*time.Millisecond)
-	require.Len(t, recordsAt(slog.LevelError, records()), 1)
-}
-
-func TestInvalidSubmissionsAfterATelemetryRefusalAreNotSentAndEachContextKindIsLoggedOnce(t *testing.T) {
+func TestInvalidSubmissionsDuringATelemetryPauseAreNotSentAndEachContextKindIsLoggedOnce(t *testing.T) {
 	t.Parallel()
 	server := startSDKServer(t, standardPayload().json())
 	server.answerTelemetryWith(http.StatusUnauthorized)
@@ -956,14 +935,15 @@ func TestInvalidSubmissionsAfterATelemetryRefusalAreNotSentAndEachContextKindIsL
 
 	client.BoolValue("new-checkout", false, noUser)
 	awaitFor(t, server.telemetryRequests, firstScheduledFlushTimeout)
-	require.Eventually(t, func() bool { return len(recordsAt(slog.LevelError, records())) == 1 }, awaitTimeout, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return len(recordsAt(slog.LevelWarn, records())) == 1 }, awaitTimeout, 10*time.Millisecond)
 	client.BoolValue("new-checkout", false, proUserWithContextKind("Device"))
 	client.BoolValue("new-checkout", false, proUserWithContextKind("Device"))
 	client.BoolValue("new-checkout", false, proUserWithContextKind("Tenant"))
 	require.NoError(t, client.Close())
 
 	expectNoTelemetry(t, server, 200*time.Millisecond)
-	require.Len(t, recordsAt(slog.LevelError, records()), 3)
+	require.Len(t, invalidContextKindErrorsFor("Device", records()), 1)
+	require.Len(t, invalidContextKindErrorsFor("Tenant", records()), 1)
 }
 
 func TestAServerErrorIsLoggedAsAWarningAndTelemetryContinues(t *testing.T) {

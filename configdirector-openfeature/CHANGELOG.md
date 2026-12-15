@@ -25,6 +25,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   evaluated with the context, and the report counts an invalid context submission with the reason,
   as ConfigDirector counted it on arrival until now. The change is in the `configdirector` module,
   which this release will require.
+- A connection or a poll that ConfigDirector rejects, meaning it answers with a 4xx status other
+  than 429 such as a 401 for a server SDK key it does not accept or a 404, no longer ends the
+  connection for the life of the provider. The provider now keeps retrying on a rejection schedule
+  whose steps are 1, 2, 4, 8, 16 and 32 minutes, then 60 minutes every time, counted by the
+  rejections in a row, and it starts over at the first step once a stream opens or a poll is
+  accepted.
+  Each wait is a random length between half its step and the whole step. In polling mode the next
+  poll after a rejected one waits the longer of the polling interval and the rejection wait, and
+  polling returns to its interval once a poll is accepted. When a retry is accepted the provider
+  emits `PROVIDER_READY` and serves the configs' values, so an application recovers without a
+  restart once the cause is repaired.
+
+  The first rejection in a row is reported as before: registering the provider fails with
+  `PROVIDER_NOT_READY` once the connection timeout elapses, OpenFeature reports `ErrorState` and an
+  error is logged. The logged message now names the status and the next wait, for example
+  'Connection failed with status: 401. The client will try again in 45 seconds.', where it said the
+  stream or polling would not be retried; its `cause` attribute still carries ConfigDirector's
+  answer. Each later rejection in a row logs one warning naming the next wait; a rejection that
+  follows an opened stream or an accepted poll is logged as an error again. The change is in the
+  `configdirector` module, which this release will require.
+- A telemetry report that ConfigDirector rejects, meaning it answers with a 4xx status other than
+  413 and 429, no longer ends telemetry for the life of the provider. The provider now pauses
+  telemetry for the wait of the same schedule, counted by the rejected reports in a row: it discards
+  the telemetry it holds, collects and sends nothing during the pause, then collects again and
+  reports at its next flush. The count starts over once a report is accepted. Evaluations and
+  tracked events during a pause are not reported and are not counted as dropped. Each rejected
+  report logs one warning naming the pause, for example 'A telemetry report was rejected with
+  status 401. Telemetry is paused for 45 seconds.', where it logged an error saying no more
+  telemetry was sent. A report rejected while the provider is shutting down logs a warning naming
+  only the rejection, and no pause begins. While telemetry is paused, the error for a context with
+  an invalid kind is logged once per kind for the pause, and again after it; it was logged once for
+  the rest of the provider's life after telemetry ended. The change is in the `configdirector`
+  module, which this release will require.
 
 ### Fixed
 

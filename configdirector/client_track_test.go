@@ -841,24 +841,24 @@ func TestTrackDoesNothingAfterClose(t *testing.T) {
 	require.Empty(t, recordsAt(slog.LevelError, records()))
 }
 
-func TestAnEventTrackedAfterATelemetryRefusalIsNotSentAndLogsNoWarning(t *testing.T) {
+func TestAnEventTrackedDuringATelemetryPauseIsNotSentAndLogsNoWarning(t *testing.T) {
 	t.Parallel()
 	server := startSDKServer(t, standardPayload().json())
 	server.answerTelemetryWith(http.StatusUnauthorized)
 	client, records := newLoggedClient(t, server)
 	waitForReady(t, client)
 
-	client.Track("refused", noUser, configdirector.TrackOptions{})
+	client.Track("rejected", noUser, configdirector.TrackOptions{})
 	awaitFor(t, server.telemetryRequests, firstScheduledFlushTimeout)
-	require.Eventually(t, func() bool { return len(recordsAt(slog.LevelError, records())) == 1 }, awaitTimeout, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return len(recordsAt(slog.LevelWarn, records())) == 1 }, awaitTimeout, 10*time.Millisecond)
 	expectNoTelemetry(t, server, 100*time.Millisecond)
 
 	client.Track("", noUser, configdirector.TrackOptions{})
-	client.Track("after-the-refusal", noUser, configdirector.TrackOptions{})
+	client.Track("during-the-pause", noUser, configdirector.TrackOptions{})
 	require.NoError(t, client.Close())
 
 	expectNoTelemetry(t, server, 200*time.Millisecond)
-	require.Empty(t, recordsAt(slog.LevelWarn, records()))
+	require.Len(t, recordsAt(slog.LevelWarn, records()), 1)
 }
 
 func TestAReportTooLargeForConfigDirectorIsDiscardedWithAWarningAndTelemetryContinues(t *testing.T) {

@@ -143,7 +143,7 @@ func startForwardProxy(t *testing.T, upstreamURL string, proxiedHosts chan<- str
 func TestStreamingKeepsConnectingAfterTheReadinessWaitTimesOut(t *testing.T) {
 	t.Parallel()
 	server := startSDKServer(t, standardPayload().json())
-	server.refuseNextRequest(http.StatusServiceUnavailable)
+	server.answerTheNextRequestWith(http.StatusServiceUnavailable)
 	options := server.options()
 	options.Connection.Timeout = 10 * time.Millisecond
 	client := newClient(t, options)
@@ -172,10 +172,10 @@ func TestPollingRetriesAtOnceWhenTheFirstPollGetsNoAnswer(t *testing.T) {
 	require.True(t, client.BoolValue("new-checkout", false, noUser))
 }
 
-func TestARefusedSDKKeyLeavesTheClientNotReadyWithOneErrorLog(t *testing.T) {
+func TestARejectedSDKKeyLeavesTheClientNotReadyWhenTheTimeoutElapsesWithOneErrorLog(t *testing.T) {
 	t.Parallel()
 	server := startSDKServer(t, standardPayload().json())
-	server.refuseNextRequest(http.StatusUnauthorized)
+	server.answerTheNextRequestWith(http.StatusUnauthorized)
 	logger, records := newLogger()
 	options := server.options()
 	options.Connection.Mode = configdirector.ConnectionModePolling

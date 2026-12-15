@@ -1,8 +1,10 @@
 package configdirector_test
 
 import (
+	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -21,28 +23,33 @@ const (
 	telemetryPath = "/server/telemetry/v1"
 
 	awaitTimeout = 5 * time.Second
+
+	keepaliveInterval = 15 * time.Second
 )
 
 type recordedRequest struct {
-	path     string
-	header   http.Header
-	body     map[string]any
-	bodyJSON []byte
+	path      string
+	header    http.Header
+	body      map[string]any
+	bodyJSON  []byte
+	arrivedAt time.Time
 }
 
 type sdkServer struct {
 	*httptest.Server
 
-	requests          chan recordedRequest
-	telemetryRequests chan recordedRequest
-	initialPayloads   []string
-	mutex             sync.Mutex
-	streams           map[chan string]struct{}
-	pollsAnswered     int
-	nextRefusal       int
-	refusalBody       string
-	dropNext          bool
-	telemetryStatus   int
+	httpClient             *http.Client
+	requests               chan recordedRequest
+	telemetryRequests      chan recordedRequest
+	initialPayloads        []string
+	mutex                  sync.Mutex
+	streams                map[chan string]struct{}
+	pollsAnswered          int
+	errorStatusAnswersLeft int
+	errorStatus            int
+	errorStatusBody        string
+	dropNext               bool
+	telemetryStatus        int
 }
 
 func startSDKServer(t testing.TB, initialPayloads ...string) *sdkServer {
@@ -58,6 +65,55 @@ func startSDKServerUnder(t testing.TB, pathPrefix string, initialPayloads ...str
 func startTLSSDKServer(t testing.TB, initialPayloads ...string) *sdkServer {
 	t.Helper()
 	return serveSDKServer(t, "", httptest.NewTLSServer, initialPayloads)
+}
+
+func startSDKServerInTheBubble(t testing.TB, initialPayloads ...string) *sdkServer {
+	t.Helper()
+	listener := &pipeListener{connections: make(chan net.Conn), closed: make(chan struct{})}
+	server := serveSDKServer(t, "", func(handler http.Handler) *httptest.Server {
+		served := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler, ReadHeaderTimeout: awaitTimeout}}
+		served.Start()
+		return served
+	}, initialPayloads)
+	server.httpClient = &http.Client{Transport: &http.Transport{DialContext: listener.dial, DisableKeepAlives: true}}
+	t.Cleanup(server.httpClient.CloseIdleConnections)
+	return server
+}
+
+type pipeListener struct {
+	connections chan net.Conn
+	closed      chan struct{}
+	closeOnce   sync.Once
+}
+
+func (listener *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case connection := <-listener.connections:
+		return connection, nil
+	case <-listener.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (listener *pipeListener) Close() error {
+	listener.closeOnce.Do(func() { close(listener.closed) })
+	return nil
+}
+
+func (*pipeListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 80}
+}
+
+func (listener *pipeListener) dial(ctx context.Context, _ string, _ string) (net.Conn, error) {
+	clientEnd, serverEnd := net.Pipe()
+	select {
+	case listener.connections <- serverEnd:
+		return clientEnd, nil
+	case <-listener.closed:
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func serveSDKServer(t testing.TB, pathPrefix string, serve func(http.Handler) *httptest.Server, initialPayloads []string) *sdkServer {
@@ -79,6 +135,7 @@ func serveSDKServer(t testing.TB, pathPrefix string, serve func(http.Handler) *h
 	})
 	mux.HandleFunc("POST "+pathPrefix+telemetryPath, server.serveTelemetry)
 	server.Server = serve(mux)
+	server.httpClient = server.Client()
 	t.Cleanup(server.Close)
 	return server
 }
@@ -86,7 +143,7 @@ func serveSDKServer(t testing.TB, pathPrefix string, serve func(http.Handler) *h
 func (server *sdkServer) options() configdirector.Options {
 	return configdirector.Options{
 		SDKKey:     testSDKKey,
-		Connection: configdirector.ConnectionOptions{URL: server.URL, HTTPClient: server.Client()},
+		Connection: configdirector.ConnectionOptions{URL: server.URL, HTTPClient: server.httpClient},
 	}
 }
 
@@ -98,15 +155,20 @@ func (server *sdkServer) send(payload string) {
 	}
 }
 
-func (server *sdkServer) refuseNextRequest(status int) {
-	server.refuseNextRequestWith(status, "")
+func (server *sdkServer) answerTheNextRequestWith(status int) {
+	server.answerTheNextRequestWithStatusAndBody(status, "")
 }
 
-func (server *sdkServer) refuseNextRequestWith(status int, body string) {
+func (server *sdkServer) answerTheNextRequestWithStatusAndBody(status int, body string) {
+	server.answerTheNextRequestsWith(1, status, body)
+}
+
+func (server *sdkServer) answerTheNextRequestsWith(count int, status int, body string) {
 	server.mutex.Lock()
 	defer server.mutex.Unlock()
-	server.nextRefusal = status
-	server.refusalBody = body
+	server.errorStatusAnswersLeft = count
+	server.errorStatus = status
+	server.errorStatusBody = body
 }
 
 func (server *sdkServer) answerTelemetryWith(status int) {
@@ -121,13 +183,13 @@ func (server *sdkServer) dropNextConnection() {
 	server.dropNext = true
 }
 
-func (server *sdkServer) refused(writer http.ResponseWriter) bool {
+func (server *sdkServer) failedTheRequest(writer http.ResponseWriter) bool {
 	server.mutex.Lock()
-	status := server.nextRefusal
-	body := server.refusalBody
+	answerWithTheErrorStatus := server.errorStatusAnswersLeft > 0
+	status := server.errorStatus
+	body := server.errorStatusBody
 	drop := server.dropNext
-	server.nextRefusal = 0
-	server.refusalBody = ""
+	server.errorStatusAnswersLeft = max(server.errorStatusAnswersLeft-1, 0)
 	server.dropNext = false
 	server.mutex.Unlock()
 	switch {
@@ -136,7 +198,7 @@ func (server *sdkServer) refused(writer http.ResponseWriter) bool {
 			_ = connection.Close()
 		}
 		return true
-	case status != 0:
+	case answerWithTheErrorStatus:
 		writer.WriteHeader(status)
 		_, _ = io.WriteString(writer, body)
 		return true
@@ -153,7 +215,7 @@ func recordedRequestFrom(request *http.Request) recordedRequest {
 	raw, _ := io.ReadAll(request.Body)
 	var body map[string]any
 	_ = json.Unmarshal(raw, &body)
-	return recordedRequest{path: request.URL.Path, header: request.Header.Clone(), body: body, bodyJSON: raw}
+	return recordedRequest{path: request.URL.Path, header: request.Header.Clone(), body: body, bodyJSON: raw, arrivedAt: time.Now()}
 }
 
 func (server *sdkServer) serveTelemetry(writer http.ResponseWriter, request *http.Request) {
@@ -165,7 +227,7 @@ func (server *sdkServer) serveTelemetry(writer http.ResponseWriter, request *htt
 }
 
 func (server *sdkServer) serveStream(writer http.ResponseWriter, request *http.Request) {
-	if server.refused(writer) {
+	if server.failedTheRequest(writer) {
 		server.record(request)
 		return
 	}
@@ -180,10 +242,15 @@ func (server *sdkServer) serveStream(writer http.ResponseWriter, request *http.R
 	for _, payload := range server.initialPayloads {
 		writeEvent(writer, controller, payload)
 	}
+	keepalive := time.NewTicker(keepaliveInterval)
+	defer keepalive.Stop()
 	for {
 		select {
 		case payload := <-stream:
 			writeEvent(writer, controller, payload)
+		case <-keepalive.C:
+			_, _ = io.WriteString(writer, ": keepalive\n\n")
+			_ = controller.Flush()
 		case <-request.Context().Done():
 			return
 		}
@@ -211,7 +278,7 @@ func writeEvent(writer io.Writer, controller *http.ResponseController, payload s
 
 func (server *sdkServer) servePoll(writer http.ResponseWriter, request *http.Request) {
 	server.record(request)
-	if server.refused(writer) {
+	if server.failedTheRequest(writer) {
 		return
 	}
 	server.mutex.Lock()

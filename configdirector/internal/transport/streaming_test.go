@@ -87,11 +87,11 @@ func startSDKServer(t *testing.T, scripts ...http.HandlerFunc) *sdkServer {
 	return server
 }
 
-func refuse(status int) http.HandlerFunc {
-	return refuseWith(status, "refused")
+func answerWithErrorStatus(status int) http.HandlerFunc {
+	return answerWithErrorStatusAndBody(status, "error")
 }
 
-func refuseWith(status int, body string) http.HandlerFunc {
+func answerWithErrorStatusAndBody(status int, body string) http.HandlerFunc {
 	return func(writer http.ResponseWriter, _ *http.Request) {
 		writer.WriteHeader(status)
 		_, _ = io.WriteString(writer, body)
@@ -196,6 +196,18 @@ func (recorder *logRecorder) recordsAt(level slog.Level) int {
 	return count
 }
 
+func (recorder *logRecorder) messagesAt(level slog.Level) []string {
+	recorder.mutex.Lock()
+	defer recorder.mutex.Unlock()
+	messages := []string{}
+	for _, record := range recorder.records {
+		if record.Level == level {
+			messages = append(messages, record.Message)
+		}
+	}
+	return messages
+}
+
 func (recorder *logRecorder) errorCauses() []string {
 	recorder.mutex.Lock()
 	defer recorder.mutex.Unlock()
@@ -255,9 +267,14 @@ type openedStreaming struct {
 
 func (opened *openedStreaming) letReconnect(t *testing.T) time.Duration {
 	t.Helper()
-	delay := await(t, opened.waits)
+	delay := opened.holdTheNextReconnect(t)
 	opened.waitEnds <- struct{}{}
 	return delay
+}
+
+func (opened *openedStreaming) holdTheNextReconnect(t *testing.T) time.Duration {
+	t.Helper()
+	return await(t, opened.waits)
 }
 
 type transportSetup struct {
@@ -291,6 +308,10 @@ func withCloseTimeout(timeout time.Duration) transportAdjustment {
 
 func withPollingInterval(interval time.Duration) transportAdjustment {
 	return func(setup *transportSetup) { setup.pollingInterval = interval }
+}
+
+func withRandomFraction(randomFraction float64) transportAdjustment {
+	return func(setup *transportSetup) { setup.timing.randomFraction = func() float64 { return randomFraction } }
 }
 
 func withRealDelays() transportAdjustment {
@@ -539,7 +560,7 @@ func TestTheFirstReconnectAfterAnOpenedStreamWaitsBetweenOneAndTwoSeconds(t *tes
 }
 
 func TestBackoffDelaysStayBetweenHalfAndTheFullPowerOfTwo(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusServiceUnavailable))
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusServiceUnavailable))
 
 	opened := openStreamingAgainst(t, server)
 
@@ -551,7 +572,7 @@ func TestBackoffDelaysStayBetweenHalfAndTheFullPowerOfTwo(t *testing.T) {
 }
 
 func TestBackoffDelaysAreJitteredRatherThanAFixedShareOfTheCeiling(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusServiceUnavailable))
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusServiceUnavailable))
 
 	opened := openStreamingAgainst(t, server)
 
@@ -575,7 +596,7 @@ func TestAServerThatNeverAnswersIsReconnectedAfterTheConnectTimeout(t *testing.T
 	require.Equal(t, "answered", await(t, opened.delivered))
 }
 
-func TestARefusalWhoseBodyNeverEndsIsReconnectedAfterTheConnectTimeout(t *testing.T) {
+func TestAnErrorStatusAnswerWhoseBodyNeverEndsIsReconnectedAfterTheConnectTimeout(t *testing.T) {
 	server := startSDKServer(t, func(writer http.ResponseWriter, request *http.Request) {
 		writer.WriteHeader(http.StatusServiceUnavailable)
 		_ = http.NewResponseController(writer).Flush()
@@ -604,7 +625,7 @@ func TestAnOpenStreamOutlivesTheConnectTimeout(t *testing.T) {
 }
 
 func TestBackoffDelaysAreCappedAtFiveHundredAndTwelveSeconds(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusServiceUnavailable))
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusServiceUnavailable))
 
 	opened := openStreamingAgainst(t, server)
 	for range 9 {
@@ -617,8 +638,8 @@ func TestBackoffDelaysAreCappedAtFiveHundredAndTwelveSeconds(t *testing.T) {
 
 func TestAnOpenedStreamResetsTheAttemptCount(t *testing.T) {
 	server := startSDKServer(t,
-		refuse(http.StatusServiceUnavailable),
-		refuse(http.StatusServiceUnavailable),
+		answerWithErrorStatus(http.StatusServiceUnavailable),
+		answerWithErrorStatus(http.StatusServiceUnavailable),
 		streamThenDrop("data: back\n\n"),
 		streamHeldOpen(),
 	)
@@ -632,7 +653,7 @@ func TestAnOpenedStreamResetsTheAttemptCount(t *testing.T) {
 }
 
 func TestReconnectsAreLoggedAtInfoForFiveAttemptsThenAtWarn(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusServiceUnavailable))
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusServiceUnavailable))
 
 	opened := openStreamingAgainst(t, server)
 	for range 7 {
@@ -650,19 +671,79 @@ func TestReconnectsAreLoggedAtInfoForFiveAttemptsThenAtWarn(t *testing.T) {
 	}, opened.logs.levelsByAttempt())
 }
 
-func TestA401StopsRetryingWithOneErrorLog(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusUnauthorized))
+func TestAStreamRejectedWithA401IsReconnectedAfterTheFirstRejectionWait(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusUnauthorized))
 
-	opened := openStreamingAgainst(t, server)
+	opened := openStreamingAgainst(t, server, withRandomFraction(randomFractionOfTheShortestWait))
 
-	await(t, server.requests)
-	expectNothing(t, opened.waits, 200*time.Millisecond)
-	require.Equal(t, int64(1), server.requestCount.Load())
-	require.Equal(t, 1, opened.logs.recordsAt(slog.LevelError))
+	require.Equal(t, 30*time.Second, opened.holdTheNextReconnect(t))
 }
 
-func TestARefusalThatEchoesTheSDKKeyIsLoggedWithoutIt(t *testing.T) {
-	server := startSDKServer(t, refuseWith(http.StatusUnauthorized, `{"error":"`+testSDKKey+` is not a server SDK key"}`))
+func TestAStreamReconnectedAfterARejectionDeliversItsEvents(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusUnauthorized), streamHeldOpen("data: recovered\n\n"))
+
+	opened := openStreamingAgainst(t, server, withRandomFraction(randomFractionOfTheShortestWait))
+	opened.letReconnect(t)
+
+	require.Equal(t, "recovered", await(t, opened.delivered))
+}
+
+func TestTheFirstRejectionIsLoggedAsAnErrorNamingTheStatusAndTheNextWait(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusUnauthorized))
+
+	opened := openStreamingAgainst(t, server, withRandomFraction(randomFractionOfTheShortestWait))
+	opened.holdTheNextReconnect(t)
+
+	require.Equal(t, []string{"Connection failed with status: 401. The client will try again in 30 seconds."}, opened.logs.messagesAt(slog.LevelError))
+	require.Empty(t, opened.logs.messagesAt(slog.LevelWarn))
+}
+
+func TestALaterRejectionInARowIsLoggedAsAWarningNamingTheNextWait(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusUnauthorized))
+
+	opened := openStreamingAgainst(t, server, withRandomFraction(randomFractionOfTheShortestWait))
+	opened.letReconnect(t)
+	opened.holdTheNextReconnect(t)
+
+	require.Equal(t, []string{"Connection failed with status: 401 again. The client will try again in 1 minute."}, opened.logs.messagesAt(slog.LevelWarn))
+	require.Len(t, opened.logs.messagesAt(slog.LevelError), 1)
+}
+
+func TestARejectionAfterAnOpenedStreamIsReportedInFullAtTheFirstStepAgain(t *testing.T) {
+	server := startSDKServer(t,
+		answerWithErrorStatus(http.StatusUnauthorized),
+		answerWithErrorStatus(http.StatusUnauthorized),
+		streamThenDrop("data: back\n\n"),
+		answerWithErrorStatus(http.StatusUnauthorized),
+	)
+
+	opened := openStreamingAgainst(t, server, withRandomFraction(randomFractionOfTheShortestWait))
+	opened.letReconnect(t)
+	opened.letReconnect(t)
+	require.Equal(t, "back", await(t, opened.delivered))
+	opened.letReconnect(t)
+
+	require.Equal(t, 30*time.Second, opened.holdTheNextReconnect(t))
+	require.Len(t, opened.logs.messagesAt(slog.LevelError), 2)
+}
+
+func TestAFailureBetweenTwoRejectionsLeavesThemInARow(t *testing.T) {
+	server := startSDKServer(t,
+		answerWithErrorStatus(http.StatusUnauthorized),
+		answerWithErrorStatus(http.StatusServiceUnavailable),
+		answerWithErrorStatus(http.StatusUnauthorized),
+	)
+
+	opened := openStreamingAgainst(t, server, withRandomFraction(randomFractionOfTheShortestWait))
+	opened.letReconnect(t)
+	opened.letReconnect(t)
+
+	require.Equal(t, time.Minute, opened.holdTheNextReconnect(t))
+	require.Equal(t, []string{"Connection failed with status: 401 again. The client will try again in 1 minute."}, opened.logs.messagesAt(slog.LevelWarn))
+}
+
+func TestAnErrorStatusAnswerThatEchoesTheSDKKeyIsLoggedWithoutIt(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatusAndBody(http.StatusUnauthorized, `{"error":"`+testSDKKey+` is not a server SDK key"}`))
 
 	opened := openStreamingAgainst(t, server)
 
@@ -671,8 +752,8 @@ func TestARefusalThatEchoesTheSDKKeyIsLoggedWithoutIt(t *testing.T) {
 	require.Equal(t, []string{`transport: the SDK server answered with status 401: {"error":"[the SDK key] is not a server SDK key"}`}, opened.logs.errorCauses())
 }
 
-func TestARefusalBodyIsLoggedUpToOneKiB(t *testing.T) {
-	server := startSDKServer(t, refuseWith(http.StatusUnauthorized, strings.Repeat("x", 4096)))
+func TestAnErrorStatusAnswerBodyIsLoggedUpToOneKiB(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatusAndBody(http.StatusUnauthorized, strings.Repeat("x", 4096)))
 
 	opened := openStreamingAgainst(t, server)
 
@@ -681,19 +762,17 @@ func TestARefusalBodyIsLoggedUpToOneKiB(t *testing.T) {
 	require.Equal(t, []string{"transport: the SDK server answered with status 401: " + strings.Repeat("x", 1024) + "…"}, opened.logs.errorCauses())
 }
 
-func TestA404StopsRetryingWithOneErrorLog(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusNotFound))
+func TestA404IsRetriedOnTheRejectionSchedule(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusNotFound))
 
-	opened := openStreamingAgainst(t, server)
+	opened := openStreamingAgainst(t, server, withRandomFraction(randomFractionOfTheLongestWait))
 
-	await(t, server.requests)
-	expectNothing(t, opened.waits, 200*time.Millisecond)
-	require.Equal(t, int64(1), server.requestCount.Load())
-	require.Equal(t, 1, opened.logs.recordsAt(slog.LevelError))
+	require.Equal(t, 59_999*time.Millisecond, opened.holdTheNextReconnect(t))
+	require.Equal(t, []string{"Connection failed with status: 404. The client will try again in 1 minute."}, opened.logs.messagesAt(slog.LevelError))
 }
 
 func TestA503IsRetriedWithoutAnErrorLog(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusServiceUnavailable), streamHeldOpen("data: recovered\n\n"))
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusServiceUnavailable), streamHeldOpen("data: recovered\n\n"))
 
 	opened := openStreamingAgainst(t, server)
 	opened.letReconnect(t)
@@ -724,7 +803,7 @@ func TestA429WaitsTheRetryAfterSeconds(t *testing.T) {
 }
 
 func TestA429WithoutRetryAfterBacksOff(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusTooManyRequests))
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusTooManyRequests))
 
 	opened := openStreamingAgainst(t, server)
 
@@ -741,7 +820,7 @@ func TestTheRetryFieldOfTheStreamSetsTheReconnectDelay(t *testing.T) {
 }
 
 func TestTheRetryFieldAppliesToTheStreamThatSentItOnly(t *testing.T) {
-	server := startSDKServer(t, streamThenDrop("retry: 3000\ndata: first\n\n"), refuse(http.StatusServiceUnavailable))
+	server := startSDKServer(t, streamThenDrop("retry: 3000\ndata: first\n\n"), answerWithErrorStatus(http.StatusServiceUnavailable))
 
 	opened := openStreamingAgainst(t, server)
 	require.Equal(t, 3*time.Second, opened.letReconnect(t))
@@ -826,7 +905,7 @@ func TestHeartbeatsSwitchToTheNewSessionAfterAReconnect(t *testing.T) {
 }
 
 func TestNoHeartbeatIsSentWhileTheStreamIsDown(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusServiceUnavailable))
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusServiceUnavailable))
 
 	opened := openStreamingAgainst(t, server, withHeartbeatInterval(10*time.Millisecond))
 	opened.letReconnect(t)
@@ -835,7 +914,7 @@ func TestNoHeartbeatIsSentWhileTheStreamIsDown(t *testing.T) {
 }
 
 func TestNoHeartbeatIsSentAfterTheStreamDropped(t *testing.T) {
-	server := startSDKServer(t, streamThenDrop("data: first\n\n"), refuse(http.StatusServiceUnavailable))
+	server := startSDKServer(t, streamThenDrop("data: first\n\n"), answerWithErrorStatus(http.StatusServiceUnavailable))
 
 	opened := openStreamingAgainst(t, server, withHeartbeatInterval(10*time.Millisecond))
 	opened.letReconnect(t)
@@ -875,9 +954,23 @@ func TestCloseLeavesNoGoroutineBehind(t *testing.T) {
 }
 
 func TestCloseWhileWaitingToReconnectReturnsAtOnce(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusServiceUnavailable))
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusServiceUnavailable))
 	opened := openStreamingAgainst(t, server, withRealDelays())
 	await(t, server.requests)
+	closingAt := time.Now()
+
+	err := opened.Close()
+
+	require.NoError(t, err)
+	require.Less(t, time.Since(closingAt), 500*time.Millisecond)
+	require.Eventually(t, func() bool { return transportGoroutines() == 0 }, awaitTimeout, 10*time.Millisecond)
+}
+
+func TestCloseWhileWaitingAfterARejectionReturnsAtOnce(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusUnauthorized))
+	opened := openStreamingAgainst(t, server, withRealDelays())
+	await(t, server.requests)
+	require.Eventually(t, func() bool { return opened.logs.recordsAt(slog.LevelError) == 1 }, awaitTimeout, 10*time.Millisecond)
 	closingAt := time.Now()
 
 	err := opened.Close()
@@ -913,9 +1006,9 @@ func TestCloseReportsATimeoutWhenADeliveryHandlerDoesNotReturn(t *testing.T) {
 	require.Eventually(t, func() bool { return transportGoroutines() == 0 }, awaitTimeout, 10*time.Millisecond)
 }
 
-func TestCloseAfterAFatalStopReturnsNil(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusUnauthorized))
-	opened := openStreamingAgainst(t, server)
+func TestCloseAfterStoppingOnAnUnusableURLReturnsNil(t *testing.T) {
+	server := startSDKServer(t, streamHeldOpen())
+	opened := openStreamingAgainst(t, server, withBaseURL("ftp://example.invalid"))
 	require.Eventually(t, func() bool { return opened.logs.recordsAt(slog.LevelError) == 1 }, awaitTimeout, 10*time.Millisecond)
 
 	require.NoError(t, opened.Close())
@@ -957,23 +1050,6 @@ func TestTheProtocolTimingIsNinetySecondHeartbeatsAndAFortyFiveSecondStall(t *te
 	require.Equal(t, 30*time.Second, timing.connectTimeout)
 	require.Equal(t, 30*time.Second, timing.requestTimeout)
 	require.Equal(t, 5*time.Second, timing.closeTimeout)
-}
-
-func TestBackoffDelayIsHalfTheCeilingAtZeroRandomness(t *testing.T) {
-	require.Equal(t, 4*time.Second, backoffDelay(3, 0))
-}
-
-func TestBackoffDelayApproachesTheCeilingAtFullRandomness(t *testing.T) {
-	requireBetween(t, backoffDelay(3, 0.999999), seconds(7.99), seconds(8))
-}
-
-func TestBackoffDelayTreatsAttemptZeroAsAttemptOne(t *testing.T) {
-	require.Equal(t, time.Second, backoffDelay(0, 0))
-}
-
-func TestBackoffDelayCapsTheExponentAtNine(t *testing.T) {
-	require.Equal(t, backoffDelay(9, 0.5), backoffDelay(40, 0.5))
-	require.Equal(t, 384*time.Second, backoffDelay(40, 0.5))
 }
 
 func TestRetryAfterDelayReadsWholeSeconds(t *testing.T) {
@@ -1020,63 +1096,81 @@ func TestRetryAfterDelayIsUnknownForText(t *testing.T) {
 }
 
 func TestNextStepStopsQuietlyOnceClosed(t *testing.T) {
-	step := nextStepAfter(streamEnd{kind: streamEndClosed}, 3, 0.5)
+	step := nextStepAfter(streamEnd{kind: streamEndClosed}, 3, 2, 0.5)
 
 	require.Equal(t, nextStep{kind: nextStepStopClosed}, step)
 }
 
 func TestNextStepStopsForGoodOnAnUnusableURL(t *testing.T) {
-	step := nextStepAfter(streamEnd{kind: streamEndURLUnusable}, 0, 0.5)
+	step := nextStepAfter(streamEnd{kind: streamEndURLUnusable}, 0, 0, 0.5)
 
-	require.Equal(t, nextStep{kind: nextStepStopFatal}, step)
+	require.Equal(t, nextStep{kind: nextStepStopURLUnusable}, step)
 }
 
-func TestNextStepStopsForGoodOnA403(t *testing.T) {
-	step := nextStepAfter(streamEnd{kind: streamEndRefused, status: http.StatusForbidden}, 0, 0.5)
+func TestNextStepReconnectsAfterTheFirstRejectionWaitOnA403(t *testing.T) {
+	step := nextStepAfter(streamEnd{kind: streamEndErrorStatus, status: http.StatusForbidden}, 0, 0, 0)
 
-	require.Equal(t, nextStep{kind: nextStepStopFatal}, step)
+	require.Equal(t, nextStep{kind: nextStepReconnectAfterARejectionReportedInFull, attempt: 1, rejectionsInARow: 1, delay: 30 * time.Second}, step)
+}
+
+func TestNextStepReconnectsAfterTheThirdRejectionWaitOnTheThirdRejectionInARow(t *testing.T) {
+	step := nextStepAfter(streamEnd{kind: streamEndErrorStatus, status: http.StatusUnauthorized}, 2, 2, 0)
+
+	require.Equal(t, nextStep{kind: nextStepReconnectAfterARejectionLoggedAsAWarning, attempt: 3, rejectionsInARow: 3, delay: 2 * time.Minute}, step)
 }
 
 func TestNextStepReconnectsAfterA500(t *testing.T) {
-	step := nextStepAfter(streamEnd{kind: streamEndRefused, status: http.StatusInternalServerError}, 2, 0)
+	step := nextStepAfter(streamEnd{kind: streamEndErrorStatus, status: http.StatusInternalServerError}, 2, 0, 0)
 
 	require.Equal(t, nextStep{kind: nextStepReconnect, attempt: 3, delay: 4 * time.Second, logLevel: slog.LevelInfo}, step)
 }
 
-func TestNextStepReconnectsAfterA429WithItsRetryAfter(t *testing.T) {
-	end := streamEnd{kind: streamEndRefused, status: http.StatusTooManyRequests, delayNamedByServer: 300 * time.Second, delayNamedByServerKnown: true}
+func TestNextStepLeavesTheRejectionsInARowAfterA500(t *testing.T) {
+	step := nextStepAfter(streamEnd{kind: streamEndErrorStatus, status: http.StatusInternalServerError}, 2, 2, 0)
 
-	step := nextStepAfter(end, 7, 0)
+	require.Equal(t, 2, step.rejectionsInARow)
+}
+
+func TestNextStepReconnectsAfterA429WithItsRetryAfter(t *testing.T) {
+	end := streamEnd{kind: streamEndErrorStatus, status: http.StatusTooManyRequests, delayNamedByServer: 300 * time.Second, delayNamedByServerKnown: true}
+
+	step := nextStepAfter(end, 7, 0, 0)
 
 	require.Equal(t, nextStep{kind: nextStepReconnect, attempt: 8, delay: 300 * time.Second, logLevel: slog.LevelWarn}, step)
 }
 
 func TestNextStepStartsOverAtAttemptOneAfterADroppedStream(t *testing.T) {
-	step := nextStepAfter(streamEnd{kind: streamEndDropped}, 7, 0)
+	step := nextStepAfter(streamEnd{kind: streamEndDropped}, 7, 0, 0)
 
 	require.Equal(t, nextStep{kind: nextStepReconnect, attempt: 1, delay: time.Second, logLevel: slog.LevelInfo}, step)
 }
 
+func TestNextStepStartsTheRejectionsInARowOverAfterADroppedStream(t *testing.T) {
+	step := nextStepAfter(streamEnd{kind: streamEndDropped}, 3, 3, 0)
+
+	require.Equal(t, 0, step.rejectionsInARow)
+}
+
 func TestNextStepCountsAnUnreachableServerAsAnotherAttempt(t *testing.T) {
-	step := nextStepAfter(streamEnd{kind: streamEndUnreachable}, 5, 0)
+	step := nextStepAfter(streamEnd{kind: streamEndUnreachable}, 5, 0, 0)
 
 	require.Equal(t, nextStep{kind: nextStepReconnect, attempt: 6, delay: 32 * time.Second, logLevel: slog.LevelWarn}, step)
 }
 
 func TestResponseDetailIsCappedAtOneKiBWithATruncationMarker(t *testing.T) {
-	body := strings.NewReader(strings.Repeat("x", maxRefusalDetailBytes+1))
+	body := strings.NewReader(strings.Repeat("x", maxStatusDetailBytes+1))
 
 	detail := responseDetail(body)
 
-	require.Equal(t, strings.Repeat("x", maxRefusalDetailBytes)+"…", detail)
+	require.Equal(t, strings.Repeat("x", maxStatusDetailBytes)+"…", detail)
 }
 
 func TestResponseDetailOfExactlyOneKiBIsNotTruncated(t *testing.T) {
-	body := strings.NewReader(strings.Repeat("x", maxRefusalDetailBytes))
+	body := strings.NewReader(strings.Repeat("x", maxStatusDetailBytes))
 
 	detail := responseDetail(body)
 
-	require.Equal(t, strings.Repeat("x", maxRefusalDetailBytes), detail)
+	require.Equal(t, strings.Repeat("x", maxStatusDetailBytes), detail)
 }
 
 func TestResponseDetailTrimsSurroundingWhitespace(t *testing.T) {

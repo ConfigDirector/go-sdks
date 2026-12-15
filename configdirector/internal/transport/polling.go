@@ -26,9 +26,13 @@ var (
 // while the body was being read, is sent once more right away; a second such failure is logged
 // once at error level and the next interval is waited. An error status, a request that ran past
 // its 30 second deadline and a body that is not JSON are logged at error level and not retried
-// before the next interval. A 429 waits the longer of its Retry-After and the interval. The
-// transport stops for good, logging it once at error level, on a 4xx status other than 429 and on
-// an unusable URL.
+// before the next interval. A 429 waits the longer of its Retry-After and the interval. A poll the
+// SDK server rejects, with a 4xx status other than 429, waits the longer of the interval and the
+// rejection schedule's wait: 1, 2, 4, 8, 16 and 32 minutes, then 60 minutes every time, counted by
+// the rejections in a row and started over once a poll is accepted, each wait drawn between half
+// its step and the whole step. The first rejection in a row is logged at error level and each
+// later one at warn level. The transport stops for good, logging it once at error level, on an
+// unusable URL.
 type Polling struct {
 	*shutdown
 
@@ -69,21 +73,27 @@ func (polling *Polling) run(ctx context.Context) {
 	logger := polling.options.Logger
 	lastUpdateTimestamp := ""
 	retriedAtOnce := false
+	rejectionsInARow := 0
 	for {
 		end := polling.pollOnce(ctx, lastUpdateTimestamp)
 		lastUpdateTimestamp = end.lastUpdateTimestamp
 
-		step := nextPollAfter(end, retriedAtOnce, polling.interval)
+		step := nextPollAfter(end, retriedAtOnce, rejectionsInARow, polling.interval, polling.timing.randomFraction())
 		retriedAtOnce = step.kind == pollStepRetryAtOnce
+		rejectionsInARow = step.rejectionsInARow
 		switch step.kind {
 		case pollStepStopClosed:
 			return
-		case pollStepStopFatal:
+		case pollStepStopURLUnusable:
 			logger.Error("Polling has stopped and will not be retried", slog.Any("cause", end.err))
 			return
 		case pollStepRetryAtOnce:
 			logger.Debug("The poll got no answer and is sent again at once", slog.Any("cause", end.err))
 			continue
+		case pollStepWaitAfterARejectionReportedInFull:
+			logger.Error(rejectionLogMessage(end.status, step.delay), slog.Any("cause", end.err))
+		case pollStepWaitAfterARejectionLoggedAsAWarning:
+			logger.Warn(repeatedRejectionLogMessage(end.status, step.delay), slog.Any("cause", end.err))
 		case pollStepWaitAfterFailure:
 			logger.Error("The poll failed", slog.Any("cause", end.err), slog.Duration("nextPollIn", step.delay))
 		case pollStepWaitForTheNext:
@@ -102,7 +112,7 @@ const (
 	pollEndURLUnusable
 	pollEndNetworkFailure
 	pollEndTimedOut
-	pollEndRefused
+	pollEndErrorStatus
 	pollEndUnparsable
 	pollEndUnchanged
 	pollEndDelivered
@@ -121,37 +131,55 @@ type pollStepKind int
 
 const (
 	pollStepStopClosed pollStepKind = iota
-	pollStepStopFatal
+	pollStepStopURLUnusable
 	pollStepRetryAtOnce
 	pollStepWaitAfterFailure
+	pollStepWaitAfterARejectionReportedInFull
+	pollStepWaitAfterARejectionLoggedAsAWarning
 	pollStepWaitForTheNext
 )
 
 type pollStep struct {
-	kind  pollStepKind
-	delay time.Duration
+	kind             pollStepKind
+	rejectionsInARow int
+	delay            time.Duration
 }
 
-func nextPollAfter(end pollEnd, retriedAtOnce bool, interval time.Duration) pollStep {
+func nextPollAfter(end pollEnd, retriedAtOnce bool, rejectionsInARowBefore int, interval time.Duration, randomFraction float64) pollStep {
 	switch {
 	case end.kind == pollEndClosed:
 		return pollStep{kind: pollStepStopClosed}
-	case end.kind == pollEndURLUnusable, end.kind == pollEndRefused && IsFatalStatus(end.status):
-		return pollStep{kind: pollStepStopFatal}
+	case end.kind == pollEndURLUnusable:
+		return pollStep{kind: pollStepStopURLUnusable}
 	case end.kind == pollEndNetworkFailure && !retriedAtOnce:
-		return pollStep{kind: pollStepRetryAtOnce}
-	case end.kind == pollEndNetworkFailure, end.kind == pollEndTimedOut, end.kind == pollEndRefused, end.kind == pollEndUnparsable:
-		return pollStep{kind: pollStepWaitAfterFailure, delay: delayBeforeTheNextPoll(end, interval)}
+		return pollStep{kind: pollStepRetryAtOnce, rejectionsInARow: rejectionsInARowBefore}
+	case end.kind == pollEndNetworkFailure, end.kind == pollEndTimedOut, end.kind == pollEndErrorStatus, end.kind == pollEndUnparsable:
+		return pollStepAfterAFailure(end, rejectionsInARowBefore, interval, randomFraction)
 	default:
 		return pollStep{kind: pollStepWaitForTheNext, delay: interval}
 	}
 }
 
-func delayBeforeTheNextPoll(end pollEnd, interval time.Duration) time.Duration {
-	if end.delayNamedByServerKnown {
-		return max(interval, end.delayNamedByServer)
+func pollStepAfterAFailure(end pollEnd, rejectionsInARowBefore int, interval time.Duration, randomFraction float64) pollStep {
+	retry := retryOfAFailedPoll(failedPoll{
+		pollRejected:           end.kind == pollEndErrorStatus && IsRejectionStatus(end.status),
+		rejectionsInARowBefore: rejectionsInARowBefore,
+		randomFraction:         randomFraction,
+		pollingInterval:        interval,
+	})
+	step := pollStep{rejectionsInARow: retry.rejectionsInARow, delay: retry.wait}
+	switch retry.kind {
+	case rejectionReportedInFull:
+		step.kind = pollStepWaitAfterARejectionReportedInFull
+	case rejectionLoggedAsAWarning:
+		step.kind = pollStepWaitAfterARejectionLoggedAsAWarning
+	case anotherFailure:
+		step.kind = pollStepWaitAfterFailure
+		if end.delayNamedByServerKnown {
+			step.delay = max(retry.wait, end.delayNamedByServer)
+		}
 	}
-	return interval
+	return step
 }
 
 type pollRequestBody struct {
@@ -191,7 +219,7 @@ func (polling *Polling) pollOnceUnlessClosed(ctx context.Context, lastUpdateTime
 	case response.StatusCode == http.StatusNoContent:
 		return pollEnd{kind: pollEndUnchanged, lastUpdateTimestamp: lastUpdateTimestamp}
 	case response.StatusCode < 200 || response.StatusCode > 299:
-		return polling.refusedPollEnd(response, lastUpdateTimestamp)
+		return polling.pollEndAfterAnErrorStatus(response, lastUpdateTimestamp)
 	}
 
 	body, err := readWholeBody(response.Body)
@@ -237,11 +265,11 @@ func pollEndAfterRequestError(requestCtx context.Context, err error, lastUpdateT
 	return pollEnd{kind: pollEndNetworkFailure, err: err, lastUpdateTimestamp: lastUpdateTimestamp}
 }
 
-func (polling *Polling) refusedPollEnd(response *http.Response, lastUpdateTimestamp string) pollEnd {
+func (polling *Polling) pollEndAfterAnErrorStatus(response *http.Response, lastUpdateTimestamp string) pollEnd {
 	end := pollEnd{
-		kind:                pollEndRefused,
+		kind:                pollEndErrorStatus,
 		status:              response.StatusCode,
-		err:                 polling.options.redactedRefusalError(response),
+		err:                 polling.options.redactedStatusError(response),
 		lastUpdateTimestamp: lastUpdateTimestamp,
 	}
 	if response.StatusCode == http.StatusTooManyRequests {

@@ -47,7 +47,8 @@ const (
 // rejects the SDK key, initialization fails with a *openfeature.ProviderInitError whose ErrorCode
 // is openfeature.ProviderNotReadyCode: openfeature.SetProviderAndWait returns an error wrapping
 // it, OpenFeature reports ErrorState, and evaluations return their in-code default value with the
-// error code PROVIDER_NOT_READY. After a timeout the provider keeps connecting and emits
+// error code PROVIDER_NOT_READY. Either way the provider keeps connecting, after a rejection on the
+// rejection schedule of 1, 2, 4, 8, 16 and 32 minutes, then every 60 minutes, and emits
 // PROVIDER_READY once config state arrives, and OpenFeature reports ReadyState from then on. To
 // start without waiting for ConfigDirector, register the provider with openfeature.SetProvider
 // instead, or handle the error.

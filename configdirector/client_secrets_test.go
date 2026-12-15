@@ -47,10 +47,10 @@ func TestTheSDKKeyIsNotLoggedWhenConnectingFails(t *testing.T) {
 	requireNoRecordMentions(t, records(), testSDKKey)
 }
 
-func TestTheSDKKeyIsNotLoggedWhenTheSDKServerRefusesItAndEchoesIt(t *testing.T) {
+func TestTheSDKKeyIsNotLoggedWhenTheSDKServerRejectsItAndEchoesIt(t *testing.T) {
 	t.Parallel()
 	server := startSDKServer(t, standardPayload().json())
-	server.refuseNextRequestWith(http.StatusUnauthorized, `{"error":"`+testSDKKey+` is not a server SDK key"}`)
+	server.answerTheNextRequestWithStatusAndBody(http.StatusUnauthorized, `{"error":"`+testSDKKey+` is not a server SDK key"}`)
 	logger, records := newLogger()
 	options := server.options()
 	options.Logger = logger

@@ -18,8 +18,7 @@ const (
 
 	heartbeatRequestTimeout = 10 * time.Second
 
-	maxBackoffExponent = 9
-	quietAttempts      = 5
+	quietAttempts = 5
 )
 
 var (
@@ -34,9 +33,12 @@ var (
 // capped at 512, with half of the delay drawn at random so that a fleet spreads out; the attempt
 // count starts over once a stream opens. A delay the server names, in a retry field of the
 // stream or in the Retry-After of a 429, is used as it is. A connection attempt counts as failed
-// when no response, or no end to a refusal's answer, arrives within 30 seconds. The transport
-// stops for good, logging it once at error level, on a 4xx status other than 429 and on an
-// unusable URL.
+// when no response, or no end to an error status's answer, arrives within 30 seconds. A
+// connection the SDK server rejects, with a 4xx status other than 429, is retried on the
+// rejection schedule: after 1, 2, 4, 8, 16 and 32 minutes, then every 60 minutes, counted by the
+// rejections in a row and started over once a stream opens, each wait drawn between half its step
+// and the whole step. The first rejection in a row is logged at error level and each later one at
+// warn level. The transport stops for good, logging it once at error level, on an unusable URL.
 type Streaming struct {
 	*shutdown
 
@@ -87,29 +89,36 @@ func streamEndpointsOf(baseURL string) (streamEndpoints, error) {
 func (streaming *Streaming) run(ctx context.Context) {
 	defer streaming.goroutineEnded()
 
+	logger := streaming.options.Logger
 	attempt := 0
+	rejectionsInARow := 0
 	lastEventID := ""
 	for {
 		end := streaming.streamOnce(ctx, lastEventID)
 		lastEventID = end.lastEventID
 
-		step := nextStepAfter(end, attempt, randomFraction())
+		step := nextStepAfter(end, attempt, rejectionsInARow, streaming.timing.randomFraction())
+		attempt = step.attempt
+		rejectionsInARow = step.rejectionsInARow
 		switch step.kind {
 		case nextStepStopClosed:
 			return
-		case nextStepStopFatal:
-			streaming.options.Logger.Error("The stream cannot be opened and will not be retried", slog.Any("cause", end.err))
+		case nextStepStopURLUnusable:
+			logger.Error("The stream cannot be opened and will not be retried", slog.Any("cause", end.err))
 			return
+		case nextStepReconnectAfterARejectionReportedInFull:
+			logger.Error(rejectionLogMessage(end.status, step.delay), slog.Any("cause", end.err))
+		case nextStepReconnectAfterARejectionLoggedAsAWarning:
+			logger.Warn(repeatedRejectionLogMessage(end.status, step.delay), slog.Any("cause", end.err))
 		case nextStepReconnect:
-			attempt = step.attempt
-			streaming.options.Logger.Log(ctx, step.logLevel, "Reconnecting to the stream",
+			logger.Log(ctx, step.logLevel, "Reconnecting to the stream",
 				slog.Int("attempt", step.attempt),
 				slog.Duration("delay", step.delay),
 				slog.Any("cause", end.err),
 			)
-			if !streaming.timing.wait(ctx, step.delay) {
-				return
-			}
+		}
+		if !streaming.timing.wait(ctx, step.delay) {
+			return
 		}
 	}
 }
@@ -120,7 +129,7 @@ const (
 	streamEndClosed streamEndKind = iota
 	streamEndURLUnusable
 	streamEndUnreachable
-	streamEndRefused
+	streamEndErrorStatus
 	streamEndDropped
 )
 
@@ -137,36 +146,54 @@ type nextStepKind int
 
 const (
 	nextStepStopClosed nextStepKind = iota
-	nextStepStopFatal
+	nextStepStopURLUnusable
 	nextStepReconnect
+	nextStepReconnectAfterARejectionReportedInFull
+	nextStepReconnectAfterARejectionLoggedAsAWarning
 )
 
 type nextStep struct {
-	kind     nextStepKind
-	attempt  int
-	delay    time.Duration
-	logLevel slog.Level
+	kind             nextStepKind
+	attempt          int
+	rejectionsInARow int
+	delay            time.Duration
+	logLevel         slog.Level
 }
 
-func nextStepAfter(end streamEnd, previousAttempt int, random float64) nextStep {
-	switch {
-	case end.kind == streamEndClosed:
+func nextStepAfter(end streamEnd, previousAttempt int, rejectionsInARowBefore int, randomFraction float64) nextStep {
+	switch end.kind {
+	case streamEndClosed:
 		return nextStep{kind: nextStepStopClosed}
-	case end.kind == streamEndURLUnusable, end.kind == streamEndRefused && IsFatalStatus(end.status):
-		return nextStep{kind: nextStepStopFatal}
-	case end.kind == streamEndDropped:
-		return reconnectStep(1, end, random)
+	case streamEndURLUnusable:
+		return nextStep{kind: nextStepStopURLUnusable}
+	case streamEndDropped:
+		return reconnectStepAfter(end, 1, 0, randomFraction)
 	default:
-		return reconnectStep(previousAttempt+1, end, random)
+		return reconnectStepAfter(end, previousAttempt+1, rejectionsInARowBefore, randomFraction)
 	}
 }
 
-func reconnectStep(attempt int, end streamEnd, random float64) nextStep {
-	delay := backoffDelay(attempt, random)
-	if end.delayNamedByServerKnown {
-		delay = end.delayNamedByServer
+func reconnectStepAfter(end streamEnd, attempt int, rejectionsInARowBefore int, randomFraction float64) nextStep {
+	retry := retryOfAFailedRequest(failedRequest{
+		requestRejected:        end.kind == streamEndErrorStatus && IsRejectionStatus(end.status),
+		rejectionsInARowBefore: rejectionsInARowBefore,
+		failedAttemptsInARow:   attempt,
+		randomFraction:         randomFraction,
+	})
+	step := nextStep{attempt: attempt, rejectionsInARow: retry.rejectionsInARow, delay: retry.wait}
+	switch retry.kind {
+	case rejectionReportedInFull:
+		step.kind = nextStepReconnectAfterARejectionReportedInFull
+	case rejectionLoggedAsAWarning:
+		step.kind = nextStepReconnectAfterARejectionLoggedAsAWarning
+	case anotherFailure:
+		step.kind = nextStepReconnect
+		step.logLevel = reconnectLogLevel(attempt)
+		if end.delayNamedByServerKnown {
+			step.delay = end.delayNamedByServer
+		}
 	}
-	return nextStep{kind: nextStepReconnect, attempt: attempt, delay: delay, logLevel: reconnectLogLevel(attempt)}
+	return step
 }
 
 func reconnectLogLevel(attempt int) slog.Level {
@@ -174,13 +201,6 @@ func reconnectLogLevel(attempt int) slog.Level {
 		return slog.LevelWarn
 	}
 	return slog.LevelInfo
-}
-
-func backoffDelay(attempt int, random float64) time.Duration {
-	exponent := min(max(attempt, 1), maxBackoffExponent)
-	ceiling := time.Duration(1<<exponent) * time.Second
-	fixed := ceiling / 2
-	return fixed + time.Duration(random*float64(ceiling-fixed))
 }
 
 type streamRequestBody struct {
@@ -223,7 +243,7 @@ func (streaming *Streaming) streamOnceUnlessClosed(ctx context.Context, lastEven
 	defer func() { _ = response.Body.Close() }()
 
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return streaming.refusedStreamEnd(response, lastEventID)
+		return streaming.streamEndAfterAnErrorStatus(response, lastEventID)
 	}
 	connectTimer.Stop()
 	return streaming.readStream(ctx, response, sessionID, lastEventID)
@@ -242,11 +262,11 @@ func (streaming *Streaming) openStream(ctx context.Context, sessionID string, la
 	return streaming.options.HTTPClient.Do(request)
 }
 
-func (streaming *Streaming) refusedStreamEnd(response *http.Response, lastEventID string) streamEnd {
+func (streaming *Streaming) streamEndAfterAnErrorStatus(response *http.Response, lastEventID string) streamEnd {
 	end := streamEnd{
-		kind:        streamEndRefused,
+		kind:        streamEndErrorStatus,
 		status:      response.StatusCode,
-		err:         streaming.options.redactedRefusalError(response),
+		err:         streaming.options.redactedStatusError(response),
 		lastEventID: lastEventID,
 	}
 	if response.StatusCode == http.StatusTooManyRequests {
@@ -326,7 +346,7 @@ func (streaming *Streaming) postHeartbeat(ctx context.Context, sessionID string)
 		return err
 	}
 	if status != http.StatusNoContent {
-		return refusalError(status, "")
+		return statusError(status, "")
 	}
 	return nil
 }

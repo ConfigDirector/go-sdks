@@ -212,7 +212,7 @@ func TestAServerThatClosesEveryConnectionSeesTwoRequestsPerIntervalAndOneErrorLo
 }
 
 func TestA503ProducesOneRequestAndOneErrorLogPerInterval(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusServiceUnavailable))
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusServiceUnavailable))
 
 	opened := openPollingAgainst(t, server)
 	await(t, server.requests)
@@ -225,7 +225,7 @@ func TestA503ProducesOneRequestAndOneErrorLogPerInterval(t *testing.T) {
 }
 
 func TestA503OnTheRetryIsNotRetriedAgain(t *testing.T) {
-	server := startSDKServer(t, dropConnection(), refuse(http.StatusServiceUnavailable))
+	server := startSDKServer(t, dropConnection(), answerWithErrorStatus(http.StatusServiceUnavailable))
 
 	opened := openPollingAgainst(t, server)
 	require.Equal(t, time.Minute, opened.holdTheNextPoll(t))
@@ -270,20 +270,68 @@ func TestAnUnparsableBodyIsNotRetried(t *testing.T) {
 	expectNothing(t, opened.delivered, 100*time.Millisecond)
 }
 
-func TestA401StopsPollingWithOneErrorLog(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusUnauthorized))
+func TestARejectedPollWaitsTheIntervalWhenItIsLongerThanTheRejectionWait(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusNotFound))
 
-	opened := openPollingAgainst(t, server)
+	opened := openPollingAgainst(t, server, withPollingInterval(time.Minute), withRandomFraction(randomFractionOfTheLongestWait))
 
-	await(t, server.requests)
-	expectNothing(t, opened.waits, 200*time.Millisecond)
-	require.Equal(t, int64(1), server.requestCount.Load())
-	require.Equal(t, 1, opened.logs.recordsAt(slog.LevelError))
-	require.NoError(t, opened.Close())
+	require.Equal(t, time.Minute, opened.holdTheNextPoll(t))
 }
 
-func TestAPollRefusalThatEchoesTheSDKKeyIsLoggedWithoutIt(t *testing.T) {
-	server := startSDKServer(t, refuseWith(http.StatusUnauthorized, `{"error":"`+testSDKKey+` is not a server SDK key"}`))
+func TestASecondRejectedPollInARowWaitsTheRejectionWaitWhenItIsLongerThanTheInterval(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusNotFound))
+
+	opened := openPollingAgainst(t, server, withPollingInterval(time.Minute), withRandomFraction(randomFractionOfTheLongestWait))
+	opened.letPoll(t)
+
+	require.Equal(t, 119_999*time.Millisecond, opened.holdTheNextPoll(t))
+}
+
+func TestAPollAcceptedAfterRejectedOnesDeliversItsPayload(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusNotFound), answerWithErrorStatus(http.StatusNotFound), answer(http.StatusOK, firstPayload))
+
+	opened := openPollingAgainst(t, server, withPollingInterval(time.Minute), withRandomFraction(randomFractionOfTheLongestWait))
+	opened.letPoll(t)
+	opened.letPoll(t)
+
+	require.Equal(t, firstPayload, await(t, opened.delivered))
+}
+
+func TestTheFirstRejectedPollIsLoggedAsAnErrorNamingTheStatusAndTheNextWait(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusNotFound))
+
+	opened := openPollingAgainst(t, server, withPollingInterval(time.Minute), withRandomFraction(randomFractionOfTheLongestWait))
+	opened.holdTheNextPoll(t)
+
+	require.Equal(t, []string{"Connection failed with status: 404. The client will try again in 1 minute."}, opened.logs.messagesAt(slog.LevelError))
+	require.Empty(t, opened.logs.messagesAt(slog.LevelWarn))
+}
+
+func TestALaterRejectedPollInARowIsLoggedAsAWarningNamingTheNextWait(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusNotFound))
+
+	opened := openPollingAgainst(t, server, withPollingInterval(time.Minute), withRandomFraction(randomFractionOfTheLongestWait))
+	opened.letPoll(t)
+	opened.holdTheNextPoll(t)
+
+	require.Equal(t, []string{"Connection failed with status: 404 again. The client will try again in 2 minutes."}, opened.logs.messagesAt(slog.LevelWarn))
+	require.Len(t, opened.logs.messagesAt(slog.LevelError), 1)
+}
+
+func TestARejectedPollAfterAnAcceptedOneIsReportedInFullAtTheFirstStepAgain(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusUnauthorized), answerWithErrorStatus(http.StatusUnauthorized), answer(http.StatusNoContent, ""), answerWithErrorStatus(http.StatusUnauthorized))
+
+	opened := openPollingAgainst(t, server, withPollingInterval(time.Minute), withRandomFraction(randomFractionOfTheShortestWait))
+	opened.letPoll(t)
+	opened.letPoll(t)
+	opened.letPoll(t)
+
+	require.Equal(t, time.Minute, opened.holdTheNextPoll(t))
+	require.Len(t, opened.logs.messagesAt(slog.LevelError), 2)
+}
+
+func TestAPollErrorStatusAnswerThatEchoesTheSDKKeyIsLoggedWithoutIt(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatusAndBody(http.StatusUnauthorized, `{"error":"`+testSDKKey+` is not a server SDK key"}`))
 
 	opened := openPollingAgainst(t, server)
 
@@ -293,15 +341,13 @@ func TestAPollRefusalThatEchoesTheSDKKeyIsLoggedWithoutIt(t *testing.T) {
 	require.NoError(t, opened.Close())
 }
 
-func TestA404OnTheRetryStopsPolling(t *testing.T) {
-	server := startSDKServer(t, dropConnection(), refuse(http.StatusNotFound))
+func TestA404OnTheRetryWaitsTheLongerOfTheIntervalAndTheRejectionWait(t *testing.T) {
+	server := startSDKServer(t, dropConnection(), answerWithErrorStatus(http.StatusNotFound))
 
-	opened := openPollingAgainst(t, server)
+	opened := openPollingAgainst(t, server, withPollingInterval(10*time.Second), withRandomFraction(randomFractionOfTheShortestWait))
 
-	await(t, server.requests)
-	await(t, server.requests)
-	expectNothing(t, opened.waits, 200*time.Millisecond)
-	require.Equal(t, 1, opened.logs.recordsAt(slog.LevelError))
+	require.Equal(t, 30*time.Second, opened.holdTheNextPoll(t))
+	require.Equal(t, int64(2), server.requestCount.Load())
 }
 
 func TestA429WaitsTheRetryAfterWhenItIsLongerThanTheInterval(t *testing.T) {
@@ -323,7 +369,7 @@ func TestA429WithARetryAfterShorterThanTheIntervalWaitsTheInterval(t *testing.T)
 }
 
 func TestA429WithoutRetryAfterWaitsTheInterval(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusTooManyRequests))
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusTooManyRequests))
 
 	opened := openPollingAgainst(t, server)
 
@@ -405,9 +451,23 @@ func TestClosingThePollingTransportReportsATimeoutWhenADeliveryHandlerDoesNotRet
 	require.Eventually(t, func() bool { return transportGoroutines() == 0 }, awaitTimeout, 10*time.Millisecond)
 }
 
-func TestClosingThePollingTransportAfterAFatalStopReturnsNil(t *testing.T) {
-	server := startSDKServer(t, refuse(http.StatusUnauthorized))
-	opened := openPollingAgainst(t, server)
+func TestCloseWhileWaitingAfterARejectedPollReturnsAtOnce(t *testing.T) {
+	server := startSDKServer(t, answerWithErrorStatus(http.StatusUnauthorized))
+	opened := openPollingAgainst(t, server, withRealDelays())
+	await(t, server.requests)
+	require.Eventually(t, func() bool { return opened.logs.recordsAt(slog.LevelError) == 1 }, awaitTimeout, 10*time.Millisecond)
+	closingAt := time.Now()
+
+	err := opened.Close()
+
+	require.NoError(t, err)
+	require.Less(t, time.Since(closingAt), 500*time.Millisecond)
+	require.Eventually(t, func() bool { return transportGoroutines() == 0 }, awaitTimeout, 10*time.Millisecond)
+}
+
+func TestClosingThePollingTransportAfterStoppingOnAnUnusableURLReturnsNil(t *testing.T) {
+	server := startSDKServer(t, answer(http.StatusOK, firstPayload))
+	opened := openPollingAgainst(t, server, withBaseURL("ftp://example.invalid"))
 	require.Eventually(t, func() bool { return opened.logs.recordsAt(slog.LevelError) == 1 }, awaitTimeout, 10*time.Millisecond)
 
 	require.NoError(t, opened.Close())
@@ -425,71 +485,101 @@ func TestNothingIsDeliveredAfterThePollingTransportIsClosed(t *testing.T) {
 }
 
 func TestNextPollStopsQuietlyOnceClosed(t *testing.T) {
-	step := nextPollAfter(pollEnd{kind: pollEndClosed}, false, time.Minute)
+	step := nextPollAfter(pollEnd{kind: pollEndClosed}, false, 0, time.Minute, 0)
 
 	require.Equal(t, pollStep{kind: pollStepStopClosed}, step)
 }
 
 func TestNextPollStopsForGoodOnAnUnusableURL(t *testing.T) {
-	step := nextPollAfter(pollEnd{kind: pollEndURLUnusable}, false, time.Minute)
+	step := nextPollAfter(pollEnd{kind: pollEndURLUnusable}, false, 0, time.Minute, 0)
 
-	require.Equal(t, pollStep{kind: pollStepStopFatal}, step)
+	require.Equal(t, pollStep{kind: pollStepStopURLUnusable}, step)
 }
 
-func TestNextPollStopsForGoodOnA403(t *testing.T) {
-	step := nextPollAfter(pollEnd{kind: pollEndRefused, status: http.StatusForbidden}, false, time.Minute)
+func TestNextPollWaitsTheLongerOfTheIntervalAndTheRejectionWaitAfterA403(t *testing.T) {
+	step := nextPollAfter(pollEnd{kind: pollEndErrorStatus, status: http.StatusForbidden}, false, 1, time.Minute, randomFractionOfTheLongestWait)
 
-	require.Equal(t, pollStep{kind: pollStepStopFatal}, step)
+	require.Equal(t, pollStep{kind: pollStepWaitAfterARejectionLoggedAsAWarning, rejectionsInARow: 2, delay: 119_999 * time.Millisecond}, step)
+}
+
+func TestNextPollReportsTheFirstRejectionInARowInFull(t *testing.T) {
+	step := nextPollAfter(pollEnd{kind: pollEndErrorStatus, status: http.StatusUnauthorized}, false, 0, time.Minute, 0)
+
+	require.Equal(t, pollStep{kind: pollStepWaitAfterARejectionReportedInFull, rejectionsInARow: 1, delay: time.Minute}, step)
 }
 
 func TestNextPollRetriesAtOnceAfterTheFirstNetworkFailure(t *testing.T) {
-	step := nextPollAfter(pollEnd{kind: pollEndNetworkFailure}, false, time.Minute)
+	step := nextPollAfter(pollEnd{kind: pollEndNetworkFailure}, false, 0, time.Minute, 0)
 
 	require.Equal(t, pollStep{kind: pollStepRetryAtOnce}, step)
 }
 
+func TestNextPollKeepsTheRejectionsInARowWhenItRetriesAtOnce(t *testing.T) {
+	step := nextPollAfter(pollEnd{kind: pollEndNetworkFailure}, false, 2, time.Minute, 0)
+
+	require.Equal(t, 2, step.rejectionsInARow)
+}
+
 func TestNextPollWaitsTheIntervalAfterTheSecondNetworkFailure(t *testing.T) {
-	step := nextPollAfter(pollEnd{kind: pollEndNetworkFailure}, true, time.Minute)
+	step := nextPollAfter(pollEnd{kind: pollEndNetworkFailure}, true, 0, time.Minute, 0)
 
 	require.Equal(t, pollStep{kind: pollStepWaitAfterFailure, delay: time.Minute}, step)
 }
 
 func TestNextPollWaitsTheIntervalAfterA500(t *testing.T) {
-	step := nextPollAfter(pollEnd{kind: pollEndRefused, status: http.StatusInternalServerError}, false, time.Minute)
+	step := nextPollAfter(pollEnd{kind: pollEndErrorStatus, status: http.StatusInternalServerError}, false, 0, time.Minute, 0)
 
 	require.Equal(t, pollStep{kind: pollStepWaitAfterFailure, delay: time.Minute}, step)
 }
 
-func TestNextPollWaitsTheLongerOfTheIntervalAndTheRetryAfterOfA429(t *testing.T) {
-	end := pollEnd{kind: pollEndRefused, status: http.StatusTooManyRequests, delayNamedByServer: 300 * time.Second, delayNamedByServerKnown: true}
+func TestNextPollLeavesTheRejectionsInARowAfterA500(t *testing.T) {
+	step := nextPollAfter(pollEnd{kind: pollEndErrorStatus, status: http.StatusInternalServerError}, false, 2, time.Minute, 0)
 
-	step := nextPollAfter(end, false, time.Minute)
+	require.Equal(t, 2, step.rejectionsInARow)
+}
+
+func TestNextPollWaitsTheLongerOfTheIntervalAndTheRetryAfterOfA429(t *testing.T) {
+	end := pollEnd{kind: pollEndErrorStatus, status: http.StatusTooManyRequests, delayNamedByServer: 300 * time.Second, delayNamedByServerKnown: true}
+
+	step := nextPollAfter(end, false, 0, time.Minute, 0)
 
 	require.Equal(t, pollStep{kind: pollStepWaitAfterFailure, delay: 300 * time.Second}, step)
 }
 
 func TestNextPollWaitsTheIntervalAfterATimedOutRequest(t *testing.T) {
-	step := nextPollAfter(pollEnd{kind: pollEndTimedOut}, false, time.Minute)
+	step := nextPollAfter(pollEnd{kind: pollEndTimedOut}, false, 0, time.Minute, 0)
 
 	require.Equal(t, pollStep{kind: pollStepWaitAfterFailure, delay: time.Minute}, step)
 }
 
 func TestNextPollWaitsTheIntervalAfterAnUnparsableBody(t *testing.T) {
-	step := nextPollAfter(pollEnd{kind: pollEndUnparsable}, false, time.Minute)
+	step := nextPollAfter(pollEnd{kind: pollEndUnparsable}, false, 0, time.Minute, 0)
 
 	require.Equal(t, pollStep{kind: pollStepWaitAfterFailure, delay: time.Minute}, step)
 }
 
 func TestNextPollWaitsTheIntervalAfterA204(t *testing.T) {
-	step := nextPollAfter(pollEnd{kind: pollEndUnchanged}, false, time.Minute)
+	step := nextPollAfter(pollEnd{kind: pollEndUnchanged}, false, 0, time.Minute, 0)
 
 	require.Equal(t, pollStep{kind: pollStepWaitForTheNext, delay: time.Minute}, step)
 }
 
+func TestNextPollStartsTheRejectionsInARowOverAfterA204(t *testing.T) {
+	step := nextPollAfter(pollEnd{kind: pollEndUnchanged}, false, 3, time.Minute, 0)
+
+	require.Equal(t, 0, step.rejectionsInARow)
+}
+
 func TestNextPollWaitsTheIntervalAfterADeliveredPayload(t *testing.T) {
-	step := nextPollAfter(pollEnd{kind: pollEndDelivered}, true, time.Minute)
+	step := nextPollAfter(pollEnd{kind: pollEndDelivered}, true, 0, time.Minute, 0)
 
 	require.Equal(t, pollStep{kind: pollStepWaitForTheNext, delay: time.Minute}, step)
+}
+
+func TestNextPollStartsTheRejectionsInARowOverAfterADeliveredPayload(t *testing.T) {
+	step := nextPollAfter(pollEnd{kind: pollEndDelivered}, false, 3, time.Minute, 0)
+
+	require.Equal(t, 0, step.rejectionsInARow)
 }
 
 func TestARequestErrorAfterTheDeadlineIsATimedOutPoll(t *testing.T) {
