@@ -8,8 +8,17 @@ import (
 )
 
 type configSnapshot struct {
-	configs  map[string]configDefinition
-	segments evaluation.Segments
+	configs     map[string]configDefinition
+	configsByID evaluation.ConfigsByID
+	segments    evaluation.Segments
+}
+
+func newConfigSnapshot(configs map[string]configDefinition, segments evaluation.Segments) *configSnapshot {
+	configsByID := make(evaluation.ConfigsByID, len(configs))
+	for _, definition := range configs {
+		configsByID[definition.id] = definition.evaluationConfig()
+	}
+	return &configSnapshot{configs: configs, configsByID: configsByID, segments: segments}
 }
 
 func (snapshot *configSnapshot) withPayload(payload serverPayload) *configSnapshot {
@@ -20,36 +29,32 @@ func (snapshot *configSnapshot) withPayload(payload serverPayload) *configSnapsh
 }
 
 func (snapshot *configSnapshot) replacedBy(payload serverPayload) *configSnapshot {
-	replaced := &configSnapshot{
-		configs:  make(map[string]configDefinition, len(payload.configs)),
-		segments: make(evaluation.Segments, len(payload.segments)),
-	}
-	maps.Copy(replaced.configs, payload.configs)
-	maps.Copy(replaced.segments, payload.segments)
+	configs := make(map[string]configDefinition, len(payload.configs))
+	segments := make(evaluation.Segments, len(payload.segments))
+	maps.Copy(configs, payload.configs)
+	maps.Copy(segments, payload.segments)
 	if snapshot == nil {
-		return replaced
+		return newConfigSnapshot(configs, segments)
 	}
 	for _, key := range payload.unreadableConfigKeys() {
 		if heldDefinition, found := snapshot.configs[key]; found {
-			replaced.configs[key] = heldDefinition
+			configs[key] = heldDefinition
 		}
 	}
 	for _, segmentID := range payload.unreadableSegmentIDs() {
 		if heldDefinition, found := snapshot.segments[segmentID]; found {
-			replaced.segments[segmentID] = heldDefinition
+			segments[segmentID] = heldDefinition
 		}
 	}
-	return replaced
+	return newConfigSnapshot(configs, segments)
 }
 
 func (snapshot *configSnapshot) mergedWith(payload serverPayload) *configSnapshot {
-	merged := &configSnapshot{
-		configs:  maps.Clone(snapshot.configs),
-		segments: maps.Clone(snapshot.segments),
-	}
-	maps.Copy(merged.configs, payload.configs)
-	maps.Copy(merged.segments, payload.segments)
-	return merged
+	configs := maps.Clone(snapshot.configs)
+	segments := maps.Clone(snapshot.segments)
+	maps.Copy(configs, payload.configs)
+	maps.Copy(segments, payload.segments)
+	return newConfigSnapshot(configs, segments)
 }
 
 func (snapshot *configSnapshot) servedConfigOf(key string, context evaluation.Context) (servedConfig, bool) {
@@ -57,7 +62,7 @@ func (snapshot *configSnapshot) servedConfigOf(key string, context evaluation.Co
 	if !found {
 		return servedConfig{}, false
 	}
-	return definition.evaluatedFor(context, snapshot.segments), true
+	return definition.evaluatedFor(context, snapshot.segments, snapshot.configsByID), true
 }
 
 func (snapshot *configSnapshot) statesOf(keys []string, context evaluation.Context) []ConfigState {
@@ -75,13 +80,7 @@ func (snapshot *configSnapshot) keys() []string {
 }
 
 func (snapshot *configSnapshot) changesFrom(previous *configSnapshot, payload serverPayload) ConfigsUpdated {
-	updated := ConfigsUpdated{Keys: []string{}, RemovedKeys: []string{}}
-	for _, key := range snapshot.keys() {
-		_, carried := payload.configs[key]
-		if carried || snapshot.configs[key].usesAnySegment(payload.segments) {
-			updated.Keys = append(updated.Keys, key)
-		}
-	}
+	updated := ConfigsUpdated{Keys: snapshot.keysUpdatedBy(payload), RemovedKeys: []string{}}
 	if previous != nil {
 		for _, key := range previous.keys() {
 			if _, held := snapshot.configs[key]; !held {
@@ -92,22 +91,49 @@ func (snapshot *configSnapshot) changesFrom(previous *configSnapshot, payload se
 	return updated
 }
 
+func (snapshot *configSnapshot) keysUpdatedBy(payload serverPayload) []string {
+	listedKeys := map[string]struct{}{}
+	newlyListedConfigIDs := map[string]struct{}{}
+	for key, definition := range snapshot.configs {
+		_, carried := payload.configs[key]
+		if carried || definition.usesAnySegment(payload.segments) {
+			listedKeys[key] = struct{}{}
+			newlyListedConfigIDs[definition.id] = struct{}{}
+		}
+	}
+	for len(newlyListedConfigIDs) > 0 {
+		dependentConfigIDs := map[string]struct{}{}
+		for key, definition := range snapshot.configs {
+			_, listed := listedKeys[key]
+			if !listed && definition.hasPrerequisiteOnAnyConfig(newlyListedConfigIDs) {
+				listedKeys[key] = struct{}{}
+				dependentConfigIDs[definition.id] = struct{}{}
+			}
+		}
+		newlyListedConfigIDs = dependentConfigIDs
+	}
+	keys := slices.AppendSeq([]string{}, maps.Keys(listedKeys))
+	slices.Sort(keys)
+	return keys
+}
+
 type servedConfig struct {
 	state  ConfigState
 	reason EvaluationReason
 }
 
 func (config servedConfig) holdsAValue() bool {
-	return config.reason == EvaluationReasonFoundMatch || config.reason == EvaluationReasonRolloutSkippedNoIdentifier
+	return config.reason == EvaluationReasonFoundMatch ||
+		config.reason == EvaluationReasonRolloutSkippedNoIdentifier ||
+		config.reason == EvaluationReasonPrerequisiteNotMet
 }
 
-func (definition configDefinition) evaluatedFor(context evaluation.Context, segments evaluation.Segments) servedConfig {
-	config := evaluation.Config{ID: definition.id, TargetingRules: definition.targetingRules}
-	servedValue := evaluation.Evaluate(config, context, segments)
-	reason := EvaluationReasonFoundMatch
-	if servedValue.RolloutSkippedNoIdentifier {
-		reason = EvaluationReasonRolloutSkippedNoIdentifier
-	}
+func (definition configDefinition) evaluationConfig() evaluation.Config {
+	return evaluation.Config{ID: definition.id, TargetingRules: definition.targetingRules}
+}
+
+func (definition configDefinition) evaluatedFor(context evaluation.Context, segments evaluation.Segments, configsByID evaluation.ConfigsByID) servedConfig {
+	servedValue := evaluation.Evaluate(definition.evaluationConfig(), context, segments, configsByID)
 	return servedConfig{
 		state: ConfigState{
 			ID:        definition.id,
@@ -119,7 +145,18 @@ func (definition configDefinition) evaluatedFor(context evaluation.Context, segm
 			RuleID:    servedValue.RuleID,
 			ShareID:   servedValue.ShareID,
 		},
-		reason: reason,
+		reason: reasonFor(servedValue),
+	}
+}
+
+func reasonFor(servedValue evaluation.ServedValue) EvaluationReason {
+	switch {
+	case servedValue.PrerequisiteNotMet:
+		return EvaluationReasonPrerequisiteNotMet
+	case servedValue.RolloutSkippedNoIdentifier:
+		return EvaluationReasonRolloutSkippedNoIdentifier
+	default:
+		return EvaluationReasonFoundMatch
 	}
 }
 
@@ -139,6 +176,15 @@ func (definition configDefinition) usesAnySegment(segments evaluation.Segments) 
 					return true
 				}
 			}
+		}
+	}
+	return false
+}
+
+func (definition configDefinition) hasPrerequisiteOnAnyConfig(configIDs map[string]struct{}) bool {
+	for _, prerequisite := range definition.targetingRules.Prerequisites {
+		if _, found := configIDs[prerequisite.ConfigID]; found {
+			return true
 		}
 	}
 	return false

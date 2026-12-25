@@ -52,10 +52,10 @@ func (listener *pipeListener) dial(ctx context.Context, _ string, _ string) (net
 	}
 }
 
-func startSDKServerInTheBubble(t *testing.T) *sdkServer {
+func startSDKServerInTheBubble(t *testing.T, payload string) *sdkServer {
 	t.Helper()
 	listener := &pipeListener{connections: make(chan net.Conn), closed: make(chan struct{})}
-	server := serveSDKServer(configState, func(handler http.Handler) *httptest.Server {
+	server := serveSDKServer(payload, func(handler http.Handler) *httptest.Server {
 		served := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}}
 		served.Start()
 		return served
@@ -67,7 +67,7 @@ func startSDKServerInTheBubble(t *testing.T) *sdkServer {
 
 func TestAProviderWhoseSDKKeyIsRejectedAnnouncesReadinessOnceALaterPollIsAccepted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		server := startSDKServerInTheBubble(t)
+		server := startSDKServerInTheBubble(t, configState)
 		server.rejectTheNextPollWith(http.StatusUnauthorized)
 		options := server.options()
 		options.Connection.PollingInterval = time.Minute

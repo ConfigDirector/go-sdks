@@ -9,8 +9,9 @@ import (
 
 // ConfigsUpdated describes one update of config state received from ConfigDirector.
 type ConfigsUpdated struct {
-	// Keys are the configs the update carried, and the configs whose targeting rules use a
-	// segment the update carried, sorted. A watch on any of them fires with its new value.
+	// Keys are the configs the update carried, the configs whose targeting rules use a segment the
+	// update carried, and every config that has one of those as a prerequisite, directly or through
+	// a chain, sorted. A watch on any of them fires with its new value.
 	Keys []string
 
 	// RemovedKeys are the configs the client held that a full update no longer carries, sorted.

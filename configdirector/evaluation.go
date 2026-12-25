@@ -48,6 +48,12 @@ const (
 	// EvaluationReasonFoundMatch.
 	EvaluationReasonRolloutSkippedNoIdentifier EvaluationReason = "rollout-skipped-no-identifier"
 
+	// EvaluationReasonPrerequisiteNotMet means the config's not-met value was served because the
+	// context does not meet the config's prerequisites. Its UsedDefault is false: the value comes
+	// from ConfigDirector. Server SDKs report this reason, and client SDKs report found-match for a
+	// value ConfigDirector evaluated for them.
+	EvaluationReasonPrerequisiteNotMet EvaluationReason = "prerequisite-not-met"
+
 	// EvaluationReasonConfigStateMissing means the client holds no config with the requested key.
 	EvaluationReasonConfigStateMissing EvaluationReason = "config-state-missing"
 

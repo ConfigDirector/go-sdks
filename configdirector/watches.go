@@ -7,13 +7,14 @@ import (
 
 // WatchBool registers a handler for the boolean value of key as evaluated for userContext, and
 // returns a func that cancels the watch. The handler is called with the newly evaluated value
-// whenever an update carries the key or a segment its targeting rules use, and with
-// defaultValue whenever the config cannot be read, as BoolValue would return it: a full update
-// that no longer carries the key fires the watch with defaultValue. Each call also reaches the
-// OnConfigEvaluated handlers. Handlers run on the connection's goroutine, so one that blocks
-// delays later updates. A panic in a handler is recovered and logged at error level; the other
-// watches and the connection continue. The client holds the watch until the returned func,
-// UnwatchAll or Close is called. After Close, nothing is registered.
+// whenever an update carries the key, a segment its targeting rules use, a config it depends on
+// through its prerequisites, directly or through a chain, or a segment the targeting rules of such
+// a config use. It is called with defaultValue whenever the config cannot be read, as BoolValue
+// would return it: a full update that no longer carries the key fires the watch with defaultValue.
+// Each call also reaches the OnConfigEvaluated handlers. Handlers run on the connection's
+// goroutine, so one that blocks delays later updates. A panic in a handler is recovered and logged
+// at error level; the other watches and the connection continue. The client holds the watch until
+// the returned func, UnwatchAll or Close is called. After Close, nothing is registered.
 func (client *Client) WatchBool(key string, defaultValue bool, userContext UserContext, handler func(bool)) (unsubscribe func()) {
 	return watchValue(client, key, defaultValue, userContext, boolFrom, handler)
 }

@@ -34,6 +34,7 @@ type sdkServer struct {
 	polls            chan recordedRequest
 	telemetryReports chan []byte
 	rejectionsInTurn chan int
+	updatesInTurn    chan string
 }
 
 func startSDKServer(t *testing.T) *sdkServer {
@@ -50,7 +51,7 @@ func startSDKServerServing(t *testing.T, payload string) *sdkServer {
 }
 
 func serveSDKServer(payload string, serve func(http.Handler) *httptest.Server) *sdkServer {
-	server := &sdkServer{polls: make(chan recordedRequest, 16), telemetryReports: make(chan []byte, 16), rejectionsInTurn: make(chan int, 16)}
+	server := &sdkServer{polls: make(chan recordedRequest, 16), telemetryReports: make(chan []byte, 16), rejectionsInTurn: make(chan int, 16), updatesInTurn: make(chan string, 16)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+pollingPath, func(writer http.ResponseWriter, request *http.Request) {
 		var body struct {
@@ -65,7 +66,12 @@ func serveSDKServer(payload string, serve func(http.Handler) *httptest.Server) *
 		default:
 		}
 		writer.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(writer, payload)
+		select {
+		case update := <-server.updatesInTurn:
+			_, _ = io.WriteString(writer, update)
+		default:
+			_, _ = io.WriteString(writer, payload)
+		}
 	})
 	mux.HandleFunc("POST "+telemetryPath, func(writer http.ResponseWriter, request *http.Request) {
 		report, _ := io.ReadAll(request.Body)
@@ -78,6 +84,10 @@ func serveSDKServer(payload string, serve func(http.Handler) *httptest.Server) *
 
 func (server *sdkServer) rejectTheNextPollWith(status int) {
 	server.rejectionsInTurn <- status
+}
+
+func (server *sdkServer) answerTheNextPollWith(update string) {
+	server.updatesInTurn <- update
 }
 
 func (server *sdkServer) options() configdirector.Options {

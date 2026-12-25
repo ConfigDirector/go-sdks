@@ -53,13 +53,17 @@ type Rule struct {
 	Percentages []Percentage
 }
 
-// TargetingRules are a config's rules and the default targeting rule value served when none
-// applies.
+// TargetingRules are a config's rules, the default targeting rule value served when none applies,
+// and the prerequisites checked before them with the value served when one is not met.
 type TargetingRules struct {
-	DefaultValue       string
-	DefaultValueID     string
-	DefaultVariationID string
-	Rules              []Rule
+	DefaultValue                   string
+	DefaultValueID                 string
+	DefaultVariationID             string
+	Rules                          []Rule
+	Prerequisites                  []Prerequisite
+	PrerequisitesNotMetValue       string
+	PrerequisitesNotMetValueID     string
+	PrerequisitesNotMetVariationID string
 }
 
 // Config is a config as the evaluator sees it: its id, which seeds percentage rollouts, and its
@@ -70,7 +74,7 @@ type Config struct {
 }
 
 // ServedValue is the value the targeting rules served, as text, and whether a rule served it
-// rather than the default targeting rule value.
+// rather than the default targeting rule value or the not-met value.
 type ServedValue struct {
 	Text                       string
 	ValueID                    string
@@ -79,6 +83,7 @@ type ServedValue struct {
 	ShareID                    string
 	RuleMatched                bool
 	RolloutSkippedNoIdentifier bool
+	PrerequisiteNotMet         bool
 }
 
 // Evaluate serves config's value for context: the value of the first rule in evaluation order
@@ -86,7 +91,26 @@ type ServedValue struct {
 // without an identifier does not apply, like a conditional rule whose conditions fail, and the
 // rules after it are tried; the default targeting rule value then says a rollout was skipped
 // when no later rule applied. A segment condition is looked up in segments.
-func Evaluate(config Config, context Context, segments Segments) ServedValue {
+//
+// The config's prerequisites are checked in list order before any rule, each by evaluating the
+// config it names, found in configsByID, for the same context and comparing the value served by
+// exact text. At the first one that is not met the not-met value is served and no rule runs. A
+// prerequisite is also not met when configsByID does not hold its config, and when checking it
+// would evaluate a sixth config of a chain that starts at config.
+func Evaluate(config Config, context Context, segments Segments, configsByID ConfigsByID) ServedValue {
+	return config.serveAtChainPosition(firstChainPosition, context, segments, configsByID)
+}
+
+func (config Config) serveAtChainPosition(chainPosition int, context Context, segments Segments, configsByID ConfigsByID) ServedValue {
+	for _, prerequisite := range config.TargetingRules.Prerequisites {
+		if !prerequisite.isMet(chainPosition, context, segments, configsByID) {
+			return config.TargetingRules.notMetValue()
+		}
+	}
+	return config.serveFromRules(context, segments)
+}
+
+func (config Config) serveFromRules(context Context, segments Segments) ServedValue {
 	aRolloutWasSkipped := false
 	for _, rule := range inEvaluationOrder(config.TargetingRules.Rules) {
 		servedValue, outcome := rule.serve(config.ID, context, segments)
@@ -108,6 +132,15 @@ func (targetingRules TargetingRules) defaultTargetingRuleValue() ServedValue {
 		Text:        targetingRules.DefaultValue,
 		ValueID:     targetingRules.DefaultValueID,
 		VariationID: targetingRules.DefaultVariationID,
+	}
+}
+
+func (targetingRules TargetingRules) notMetValue() ServedValue {
+	return ServedValue{
+		Text:               targetingRules.PrerequisitesNotMetValue,
+		ValueID:            targetingRules.PrerequisitesNotMetValueID,
+		VariationID:        targetingRules.PrerequisitesNotMetVariationID,
+		PrerequisiteNotMet: true,
 	}
 }
 

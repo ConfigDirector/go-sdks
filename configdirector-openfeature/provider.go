@@ -38,7 +38,8 @@ const (
 // Anonymous. A "kind" inside "traits" is an ordinary trait. An evaluation whose context has an
 // invalid kind still resolves successfully, to the value for no context, and the SDK logs the
 // error. A context with neither a targeting key nor an "id" attribute skips percentage rollouts: it
-// resolves to the default targeting rule value with the reason DEFAULT.
+// resolves to the default targeting rule value with the reason DEFAULT. A context that does not meet
+// a config's prerequisites resolves to the config's not-met value, also with the reason DEFAULT.
 //
 // A resolved value's variant is the name of the variation that was served, or the value's id for a
 // config without variations or an unnamed variation.
@@ -53,7 +54,8 @@ const (
 // start without waiting for ConfigDirector, register the provider with openfeature.SetProvider
 // instead, or handle the error.
 // The provider emits PROVIDER_CONFIGURATION_CHANGED whenever config state is updated, naming the
-// flags the update carried followed by the flags that were removed.
+// flags the update carried and the flags that depend on them, followed by the flags that were
+// removed.
 //
 // A client's Track reports to ConfigDirector that something happened, such as a completed checkout;
 // see Provider.Track.

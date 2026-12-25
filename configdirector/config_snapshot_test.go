@@ -148,3 +148,39 @@ func TestAPayloadWithoutConfigsYieldsAnEmptyReadySnapshot(t *testing.T) {
 	require.NotNil(t, snapshot)
 	require.Empty(t, snapshot.keys())
 }
+
+func gatedConfig(key string, prerequisiteConfigID string) configDefinition {
+	definition := textConfig(key, "open")
+	definition.targetingRules.Prerequisites = []evaluation.Prerequisite{
+		{ConfigID: prerequisiteConfigID, Operator: "is one of", TargetValues: []string{"on"}},
+	}
+	definition.targetingRules.PrerequisitesNotMetValue = "closed"
+	return definition
+}
+
+func TestAFullPayloadStillChecksThePreviousDefinitionOfAPrerequisiteConfigItCouldNotRead(t *testing.T) {
+	var none *configSnapshot
+	previous := none.withPayload(payload(payloadKindFull, textConfig("gate", "on"), gatedConfig("gated", "config-gate")))
+
+	snapshot := previous.withPayload(withUnreadableConfigs(payload(payloadKindFull, gatedConfig("gated", "config-gate")), "gate"))
+
+	require.Equal(t, map[string]string{"gate": "on", "gated": "open"}, valuesOf(snapshot))
+}
+
+func TestAFullPayloadThatDropsAPrerequisiteConfigLeavesThePrerequisiteNotMet(t *testing.T) {
+	var none *configSnapshot
+	previous := none.withPayload(payload(payloadKindFull, textConfig("gate", "on"), gatedConfig("gated", "config-gate")))
+
+	snapshot := previous.withPayload(payload(payloadKindFull, gatedConfig("gated", "config-gate")))
+
+	require.Equal(t, map[string]string{"gated": "closed"}, valuesOf(snapshot))
+}
+
+func TestAPayloadLeavesThePrerequisiteConfigsOfThePreviousSnapshotUntouched(t *testing.T) {
+	var none *configSnapshot
+	previous := none.withPayload(payload(payloadKindFull, textConfig("gate", "on"), gatedConfig("gated", "config-gate")))
+
+	previous.withPayload(payload(payloadKindDelta, textConfig("gate", "off")))
+
+	require.Equal(t, map[string]string{"gate": "on", "gated": "open"}, valuesOf(previous))
+}

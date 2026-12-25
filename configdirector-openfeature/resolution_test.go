@@ -62,6 +62,24 @@ func TestASkippedRolloutWithoutAVariationHasTheValueIDAsItsVariant(t *testing.T)
 	require.Equal(t, openfeature.ProviderResolutionDetail{Reason: openfeature.DefaultReason, Variant: "value-1"}, detail)
 }
 
+func TestANotMetValueResolvesWithTheDefaultReasonAndTheVariationNameAsItsVariant(t *testing.T) {
+	t.Parallel()
+	details := servedWith(configdirector.EvaluationReasonPrerequisiteNotMet)
+	details.Variation = &configdirector.Variation{ID: "variation-1", Name: "control"}
+
+	detail := resolutionDetailFor("express-pay", details)
+
+	require.Equal(t, openfeature.ProviderResolutionDetail{Reason: openfeature.DefaultReason, Variant: "control"}, detail)
+}
+
+func TestANotMetValueWithoutAVariationHasTheValueIDAsItsVariant(t *testing.T) {
+	t.Parallel()
+
+	detail := resolutionDetailFor("express-pay", servedWith(configdirector.EvaluationReasonPrerequisiteNotMet))
+
+	require.Equal(t, openfeature.ProviderResolutionDetail{Reason: openfeature.DefaultReason, Variant: "value-1"}, detail)
+}
+
 func TestAConfigWithoutAValueResolvesWithTheDefaultReasonAndNoError(t *testing.T) {
 	t.Parallel()
 

@@ -90,10 +90,20 @@ type wireVariation struct {
 }
 
 type wireTarget struct {
-	Rules              []wireRule      `json:"rules"`
-	DefaultValue       json.RawMessage `json:"defaultValue"`
-	DefaultValueID     string          `json:"defaultValueId"`
-	DefaultVariationID string          `json:"defaultVariationId"`
+	Rules                          []wireRule         `json:"rules"`
+	DefaultValue                   json.RawMessage    `json:"defaultValue"`
+	DefaultValueID                 string             `json:"defaultValueId"`
+	DefaultVariationID             string             `json:"defaultVariationId"`
+	Prerequisites                  []wirePrerequisite `json:"prerequisites"`
+	PrerequisitesNotMetValue       json.RawMessage    `json:"prerequisitesNotMetValue"`
+	PrerequisitesNotMetValueID     string             `json:"prerequisitesNotMetValueId"`
+	PrerequisitesNotMetVariationID string             `json:"prerequisitesNotMetVariationId"`
+}
+
+type wirePrerequisite struct {
+	ConfigID     string   `json:"configId"`
+	Operator     string   `json:"operator"`
+	TargetValues []string `json:"targetValues"`
 }
 
 type wireRule struct {
@@ -206,10 +216,14 @@ func parseConfig(raw json.RawMessage) (configDefinition, error) {
 		key:        wire.Key,
 		configType: ConfigType(wire.Type),
 		targetingRules: evaluation.TargetingRules{
-			DefaultValue:       textOf(wire.Target.DefaultValue),
-			DefaultValueID:     wire.Target.DefaultValueID,
-			DefaultVariationID: wire.Target.DefaultVariationID,
-			Rules:              rules,
+			DefaultValue:                   textOf(wire.Target.DefaultValue),
+			DefaultValueID:                 wire.Target.DefaultValueID,
+			DefaultVariationID:             wire.Target.DefaultVariationID,
+			Rules:                          rules,
+			Prerequisites:                  prerequisitesOf(wire.Target.Prerequisites),
+			PrerequisitesNotMetValue:       textOf(wire.Target.PrerequisitesNotMetValue),
+			PrerequisitesNotMetValueID:     wire.Target.PrerequisitesNotMetValueID,
+			PrerequisitesNotMetVariationID: wire.Target.PrerequisitesNotMetVariationID,
 		},
 		variations: variationsByID(wire.Variations),
 	}, nil
@@ -223,6 +237,14 @@ func variationsByID(wire []wireVariation) map[string]Variation {
 		}
 	}
 	return variations
+}
+
+func prerequisitesOf(wire []wirePrerequisite) []evaluation.Prerequisite {
+	prerequisites := make([]evaluation.Prerequisite, 0, len(wire))
+	for _, prerequisite := range wire {
+		prerequisites = append(prerequisites, evaluation.Prerequisite(prerequisite))
+	}
+	return prerequisites
 }
 
 func parseRule(wire wireRule) (evaluation.Rule, error) {

@@ -11,7 +11,7 @@ func resolutionDetailFor(key string, details configdirector.EvaluationDetails) o
 	switch details.Reason {
 	case configdirector.EvaluationReasonFoundMatch:
 		return openfeature.ProviderResolutionDetail{Reason: openfeature.TargetingMatchReason, Variant: variantOf(details)}
-	case configdirector.EvaluationReasonRolloutSkippedNoIdentifier:
+	case configdirector.EvaluationReasonRolloutSkippedNoIdentifier, configdirector.EvaluationReasonPrerequisiteNotMet:
 		return openfeature.ProviderResolutionDetail{Reason: openfeature.DefaultReason, Variant: variantOf(details)}
 	case configdirector.EvaluationReasonValueMissing:
 		return openfeature.ProviderResolutionDetail{Reason: openfeature.DefaultReason}

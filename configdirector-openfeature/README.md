@@ -66,7 +66,7 @@ offlineMode := client.Boolean(ctx, "offline-mode", false, device)
 
 A kind has 1 to 64 characters, using only lowercase letters, digits, `-` and `_`. A `kind` inside `traits` is an ordinary trait. When the kind is invalid the whole context is ignored: the evaluation still resolves successfully, to the value for no context, and the SDK logs an error.
 
-A context with neither a targeting key nor an `id` attribute skips percentage rollouts: the flag resolves to the default targeting rule value, and the targeting rules after the rollout are not tried. Give an anonymous context a stable targeting key, such as a session ID, to keep it in a rollout.
+A context with neither a targeting key nor an `id` attribute skips percentage rollouts: the targeting rules after the rollout are tried, and when none applies the flag resolves to the default targeting rule value. Give an anonymous context a stable targeting key, such as a session ID, to keep it in a rollout.
 
 ## Evaluation details
 
@@ -74,6 +74,7 @@ A context with neither a targeting key nor an `id` attribute skips percentage ro
 |---|---|---|
 | A value was evaluated | `TARGETING_MATCH`, with the variation's name as the `Variant` when it has one, otherwise the value's id | |
 | A percentage rollout was skipped because the context has no targeting key or `id`, and no rule after it applied | `DEFAULT`, with the `Variant` of the default targeting rule value | |
+| The context does not meet the config's prerequisites | `DEFAULT`, with the `Variant` of the config's not-met value | |
 | The config has no value | `DEFAULT` | |
 | No config has that key | `ERROR` | `FLAG_NOT_FOUND` |
 | The value does not match the requested type | `ERROR` | `TYPE_MISMATCH` |
@@ -81,7 +82,7 @@ A context with neither a targeting key nor an `id` attribute skips percentage ro
 
 An object evaluation decodes the config's JSON document the way `encoding/json` decodes into an `any`: an object is a `map[string]any`, an array a `[]any`, a number a `float64`. When the default is a map or a struct, only a JSON object is served, and when it is a slice or an array, only a JSON array; any other document resolves to the default with `TYPE_MISMATCH`.
 
-`PROVIDER_READY` fires once, when config first arrives. The provider emits `PROVIDER_CONFIGURATION_CHANGED` whenever configs are updated, with the keys the update carried followed by the keys that were removed.
+`PROVIDER_READY` fires once, when config first arrives. The provider emits `PROVIDER_CONFIGURATION_CHANGED` whenever configs are updated, with the keys the update carried and the keys of the configs that depend on them, followed by the keys that were removed.
 
 ## Test your code
 
