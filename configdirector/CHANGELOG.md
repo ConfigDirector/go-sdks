@@ -41,7 +41,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   the server carries a config, the watches of every config that has it as a prerequisite, directly or
   through a chain, are called with the newly evaluated value, and `ConfigsUpdated.Keys` lists those
   configs beside the configs the update included. The same holds when an update carries a segment
-  that the targeting rules of a prerequisite config use.
+  that the targeting rules of a prerequisite config use, and when an update gives a prerequisite
+  config's key to another config or no longer includes the prerequisite config.
 
 ## [0.6.0] - 2026-12-15
 

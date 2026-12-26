@@ -93,7 +93,7 @@ func (snapshot *configSnapshot) keys() []string {
 }
 
 func (snapshot *configSnapshot) changesFrom(previous *configSnapshot, payload serverPayload) ConfigsUpdated {
-	updated := ConfigsUpdated{Keys: snapshot.keysUpdatedBy(payload), RemovedKeys: []string{}}
+	updated := ConfigsUpdated{Keys: snapshot.keysUpdatedBy(payload, previous), RemovedKeys: []string{}}
 	if previous != nil {
 		for _, key := range previous.keys() {
 			if _, held := snapshot.configs[key]; !held {
@@ -104,7 +104,7 @@ func (snapshot *configSnapshot) changesFrom(previous *configSnapshot, payload se
 	return updated
 }
 
-func (snapshot *configSnapshot) keysUpdatedBy(payload serverPayload) []string {
+func (snapshot *configSnapshot) keysUpdatedBy(payload serverPayload, previous *configSnapshot) []string {
 	listedKeys := map[string]struct{}{}
 	newlyListedConfigIDs := map[string]struct{}{}
 	for key, definition := range snapshot.configs {
@@ -112,6 +112,15 @@ func (snapshot *configSnapshot) keysUpdatedBy(payload serverPayload) []string {
 		if carried || definition.usesAnySegment(payload.segments) {
 			listedKeys[key] = struct{}{}
 			newlyListedConfigIDs[definition.id] = struct{}{}
+		}
+	}
+	if previous != nil {
+		for key, definition := range previous.configs {
+			_, listed := listedKeys[key]
+			_, held := snapshot.configs[key]
+			if listed || !held {
+				newlyListedConfigIDs[definition.id] = struct{}{}
+			}
 		}
 	}
 	for len(newlyListedConfigIDs) > 0 {

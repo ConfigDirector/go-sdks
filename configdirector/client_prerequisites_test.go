@@ -596,3 +596,31 @@ func TestAPrerequisiteIsNotMetOnceItsConfigsKeyBelongsToAConfigWithAnotherID(t *
 	require.Equal(t, "open", evaluate(t, client, "chain-2", "fallback", noUser).Value)
 	require.Equal(t, "closed", evaluate(t, client, "chain-1", "fallback", noUser).Value)
 }
+
+func TestAnUpdateThatGivesAPrerequisiteConfigsKeyToAnotherIDReportsItsDependentConfigAndFiresItsWatch(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, fullPayload(chainConfigRequiring(1, 2), chainConfigServing(2, "open")))
+	updates := newRecorder[configdirector.ConfigsUpdated]()
+	values := newRecorder[string]()
+	client.OnConfigsUpdated(updates.record)
+	client.WatchString("chain-1", "fallback", noUser, values.record)
+
+	server.send(deltaPayload(withField(chainConfigServing(2, "open"), "id", "config-chain-3")).json())
+
+	require.Equal(t, configdirector.ConfigsUpdated{Keys: []string{"chain-1", "chain-2"}, RemovedKeys: []string{}}, updates.next(t))
+	require.Equal(t, "closed", values.next(t))
+}
+
+func TestAFullUpdateThatDropsThePrerequisiteConfigOfAnUnreadableConfigReportsThatConfigAndFiresItsWatch(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, fullPayload(chainConfigRequiring(1, 2), chainConfigServing(2, "open")))
+	updates := newRecorder[configdirector.ConfigsUpdated]()
+	values := newRecorder[string]()
+	client.OnConfigsUpdated(updates.record)
+	client.WatchString("chain-1", "fallback", noUser, values.record)
+
+	server.send(fullPayload(map[string]any{"key": "chain-1"}).json())
+
+	require.Equal(t, configdirector.ConfigsUpdated{Keys: []string{"chain-1"}, RemovedKeys: []string{"chain-2"}}, updates.next(t))
+	require.Equal(t, "closed", values.next(t))
+}
