@@ -90,6 +90,10 @@ func chainConfigServing(position int, value string) map[string]any {
 	return textConfig(chainKey(position), value)
 }
 
+func underItsOldKey(config map[string]any) map[string]any {
+	return withField(config, "key", "old-"+config["key"].(string))
+}
+
 func chainConfigRequiring(position int, prerequisitePositions ...int) map[string]any {
 	prerequisites := []map[string]any{}
 	for _, prerequisitePosition := range prerequisitePositions {
@@ -538,4 +542,57 @@ func TestAnUpdateReportsEachOfTwoConfigsThatAreEachOthersPrerequisiteOnce(t *tes
 	server.send(deltaPayload(chainConfigRequiring(1, 2)).json())
 
 	require.Equal(t, configdirector.ConfigsUpdated{Keys: []string{"chain-1", "chain-2"}, RemovedKeys: []string{}}, updates.next(t))
+}
+
+func TestAPrerequisiteOnARenamedConfigIsCheckedAgainstTheUpdateThatCarriedOnlyItsCurrentKey(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, fullPayload(chainConfigRequiring(1, 2), chainConfigServing(2, "shut"), underItsOldKey(chainConfigServing(2, "shut"))))
+	updates := newRecorder[configdirector.ConfigsUpdated]()
+	client.OnConfigsUpdated(updates.record)
+
+	server.send(deltaPayload(chainConfigServing(2, "open")).json())
+	updates.next(t)
+
+	require.Equal(t, "open", evaluate(t, client, "chain-2", "fallback", noUser).Value)
+	require.Equal(t, "open", evaluate(t, client, "chain-1", "fallback", noUser).Value)
+}
+
+func TestAPrerequisiteOnARenamedConfigIsStillCheckedAgainstItsNewestDefinitionAfterAnUpdateOfAnotherConfig(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, fullPayload(chainConfigRequiring(1, 2), chainConfigServing(2, "shut"), underItsOldKey(chainConfigServing(2, "shut"))))
+	updates := newRecorder[configdirector.ConfigsUpdated]()
+	client.OnConfigsUpdated(updates.record)
+
+	server.send(deltaPayload(chainConfigServing(2, "open")).json())
+	updates.next(t)
+	server.send(deltaPayload(chainConfigServing(3, "open")).json())
+	updates.next(t)
+
+	require.Equal(t, "open", evaluate(t, client, "chain-1", "fallback", noUser).Value)
+}
+
+func TestTheOldKeyOfARenamedConfigIsStillServedAfterAnUpdateThatCarriesOnlyItsNewKey(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, fullPayload(underItsOldKey(chainConfigServing(2, "open"))))
+	updates := newRecorder[configdirector.ConfigsUpdated]()
+	client.OnConfigsUpdated(updates.record)
+
+	server.send(deltaPayload(chainConfigServing(2, "open")).json())
+	updates.next(t)
+
+	require.Equal(t, "open", evaluate(t, client, "chain-2", "fallback", noUser).Value)
+	require.Equal(t, "open", evaluate(t, client, "old-chain-2", "fallback", noUser).Value)
+}
+
+func TestAPrerequisiteIsNotMetOnceItsConfigsKeyBelongsToAConfigWithAnotherID(t *testing.T) {
+	t.Parallel()
+	client, server := newReadyClientAgainst(t, fullPayload(chainConfigRequiring(1, 2), chainConfigServing(2, "open")))
+	updates := newRecorder[configdirector.ConfigsUpdated]()
+	client.OnConfigsUpdated(updates.record)
+
+	server.send(deltaPayload(withField(chainConfigServing(2, "open"), "id", "config-chain-3")).json())
+	updates.next(t)
+
+	require.Equal(t, "open", evaluate(t, client, "chain-2", "fallback", noUser).Value)
+	require.Equal(t, "closed", evaluate(t, client, "chain-1", "fallback", noUser).Value)
 }

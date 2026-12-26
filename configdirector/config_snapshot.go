@@ -13,12 +13,17 @@ type configSnapshot struct {
 	segments    evaluation.Segments
 }
 
-func newConfigSnapshot(configs map[string]configDefinition, segments evaluation.Segments) *configSnapshot {
-	configsByID := make(evaluation.ConfigsByID, len(configs))
-	for _, definition := range configs {
+func newestConfigsByID(previousConfigsByID evaluation.ConfigsByID, heldConfigs, receivedConfigs map[string]configDefinition) evaluation.ConfigsByID {
+	configsByID := make(evaluation.ConfigsByID, len(heldConfigs))
+	for _, definition := range heldConfigs {
+		if previouslyNewestConfig, found := previousConfigsByID[definition.id]; found {
+			configsByID[definition.id] = previouslyNewestConfig
+		}
+	}
+	for _, definition := range receivedConfigs {
 		configsByID[definition.id] = definition.evaluationConfig()
 	}
-	return &configSnapshot{configs: configs, configsByID: configsByID, segments: segments}
+	return configsByID
 }
 
 func (snapshot *configSnapshot) withPayload(payload serverPayload) *configSnapshot {
@@ -34,7 +39,7 @@ func (snapshot *configSnapshot) replacedBy(payload serverPayload) *configSnapsho
 	maps.Copy(configs, payload.configs)
 	maps.Copy(segments, payload.segments)
 	if snapshot == nil {
-		return newConfigSnapshot(configs, segments)
+		return &configSnapshot{configs: configs, configsByID: newestConfigsByID(nil, configs, payload.configs), segments: segments}
 	}
 	for _, key := range payload.unreadableConfigKeys() {
 		if heldDefinition, found := snapshot.configs[key]; found {
@@ -46,7 +51,11 @@ func (snapshot *configSnapshot) replacedBy(payload serverPayload) *configSnapsho
 			segments[segmentID] = heldDefinition
 		}
 	}
-	return newConfigSnapshot(configs, segments)
+	return &configSnapshot{
+		configs:     configs,
+		configsByID: newestConfigsByID(snapshot.configsByID, configs, payload.configs),
+		segments:    segments,
+	}
 }
 
 func (snapshot *configSnapshot) mergedWith(payload serverPayload) *configSnapshot {
@@ -54,7 +63,11 @@ func (snapshot *configSnapshot) mergedWith(payload serverPayload) *configSnapsho
 	segments := maps.Clone(snapshot.segments)
 	maps.Copy(configs, payload.configs)
 	maps.Copy(segments, payload.segments)
-	return newConfigSnapshot(configs, segments)
+	return &configSnapshot{
+		configs:     configs,
+		configsByID: newestConfigsByID(snapshot.configsByID, configs, payload.configs),
+		segments:    segments,
+	}
 }
 
 func (snapshot *configSnapshot) servedConfigOf(key string, context evaluation.Context) (servedConfig, bool) {
